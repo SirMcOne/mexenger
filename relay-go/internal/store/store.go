@@ -1,0 +1,67 @@
+// Package store guarda datos opacos y temporales.
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/SirMcOne/mexenger/relay-go/internal/wire"
+)
+
+var (
+	ErrNotFound = errors.New("no existe") // También token incorrecto.
+	ErrConflict = errors.New("contenido distinto")
+	ErrFull     = errors.New("cuota agotada")
+	ErrGone     = errors.New("ya no está disponible")
+	ErrDenied   = errors.New("firma incorrecta")
+)
+
+type Options struct {
+	MessageTTL    time.Duration
+	LogTTL        time.Duration
+	KeyPackageTTL time.Duration
+	IdleTTL       time.Duration // Buzones y logs sin uso.
+	MaxMessages   uint32
+	MaxBytes      uint64
+	MaxKP         uint32
+	Now           func() time.Time
+}
+
+func DefaultOptions() Options {
+	const day = 24 * time.Hour
+	return Options{
+		MessageTTL: 14 * day, LogTTL: 30 * day, KeyPackageTTL: 60 * day, IdleTTL: 180 * day,
+		MaxMessages: 2000, MaxBytes: 64 << 20, MaxKP: 100, Now: time.Now,
+	}
+}
+
+// Store permite sustituir Pebble. Toda escritura es durable al retornar.
+type Store interface {
+	BoxExists(box wire.ID) (bool, error)
+	PutBox(box wire.ID, sendTokenHash wire.Hash) (created bool, err error)
+	DeleteBox(box wire.ID) error
+	TouchBox(box wire.ID) error
+	CheckSendToken(box wire.ID, sendTokenHash wire.Hash) error
+
+	// Deposit devuelve false si ya existía un depósito idéntico.
+	Deposit(box wire.ID, sendTokenHash wire.Hash, blob wire.BlobID, data []byte) (bool, error)
+	// List devuelve mensajes con seq > after. Si hay alguno, incluye al
+	// menos uno aunque supere maxBytes.
+	List(box wire.ID, after uint64, limit, maxBytes int) ([]wire.Message, error)
+	Ack(box wire.ID, blobs []wire.BlobID) error
+
+	AddKeyPackages(box wire.ID, kps []wire.KeyPackage) error
+	CountKeyPackages(box wire.ID) (uint32, error)
+	TakeKeyPackage(box wire.ID, sendTokenHash wire.Hash) ([]byte, error)
+
+	CreateLog(log wire.ID, epoch uint64, writePK []byte, readTokenHash wire.Hash) (bool, error)
+	// AppendLog admite una sola entrada por epoch. Devuelve el epoch vigente.
+	AppendLog(log wire.ID, epoch uint64, e wire.LogAppend, verify func(writePK []byte) bool) (current uint64, created bool, err error)
+	ReadLog(log wire.ID, readTokenHash wire.Hash, from uint64, maxBytes int) (wire.LogPage, error)
+
+	Sweep(ctx context.Context) (int, error)
+	// Purge elimina físicamente lo ya borrado.
+	Purge(ctx context.Context) error
+	Close() error
+}

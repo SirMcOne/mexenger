@@ -4,6 +4,8 @@
 
 Entrega temporal de bytes opacos y orden de commits. No tiene cuentas, contactos ni historial. Un binario Go estático con dos modos: `relay` y `push-gateway`.
 
+**Estado:** implementado en `relay-go/` salvo blobs (§4.5, fase 4), push (§5, fase 2) y ACME. Hasta la fase 2, `X-Push` se acepta y se ignora.
+
 El relay ve metadatos (02 §9). No debe describirse como *zero-knowledge*.
 
 ## 2. Stack
@@ -41,7 +43,7 @@ Los tokens de envío y lectura se guardan como SHA-256 y se comparan en tiempo c
 
 ## 4. API
 
-Cuerpos de control en JSON, con binarios en base64url. Los sobres se transfieren como bytes, y los lotes como CBOR. Errores: `{"error": "codigo"}`.
+Cuerpos de control en JSON, con binarios en base64url. Los sobres se transfieren como bytes. Lotes, escrituras del log, KeyPackages y frames de WebSocket usan CBOR determinista y rechazan campos desconocidos. Errores: `{"error": "codigo"}`.
 
 ### 4.1 Buzones
 
@@ -56,7 +58,7 @@ Cuerpos de control en JSON, con binarios en base64url. Los sobres se transfieren
 
 - `blob_id`: 16 bytes aleatorios elegidos por el cliente.
 - Solo se aceptan sobres de 1, 4, 16, 64 o 256 KiB.
-- `seq` es creciente por buzón y lo asigna el relay.
+- `seq` es creciente por buzón y lo asigna el relay. Si el buzón se elimina y se vuelve a crear, empieza de nuevo en 1.
 - `X-Push: none` deposita sin avisar. Se usa para acuses y control. Revela al relay que no es un mensaje visible; se acepta para ahorrar batería.
 - Buzón inexistente y token incorrecto devuelven el mismo `404`.
 - Buzón lleno: `507`. Límite de frecuencia: `429` con `Retry-After`.
@@ -65,13 +67,15 @@ Cuerpos de control en JSON, con binarios en base64url. Los sobres se transfieren
 
 ### 4.2 WebSocket `GET /v1/listen`
 
-1. Primer frame en menos de 10 segundos: `{type: "auth", session}`. El token no va en la URL porque acabaría en los registros.
-2. El relay envía lo pendiente y después lo nuevo: `{type: "msg", mailbox_id, seq, blob_id, data}`.
-3. El cliente responde `{type: "ack", mailbox_id, blob_ids}` tras guardarlo.
-4. Máximo 64 mensajes o 4 MiB sin confirmar; después, el relay espera.
-5. El cliente renueva con otro `auth` antes de que caduque la sesión. Ping cada 30 segundos.
+Todos los frames son binarios, en CBOR.
 
-La suscripción se registra antes de leer lo pendiente, para no perder mensajes entre ambos pasos. Los duplicados se eliminan por `seq`.
+1. Primer frame en menos de 10 segundos: `{type: "auth", session}`. El token no va en la URL porque acabaría en los registros.
+2. El relay responde `{type: "ready"}`, envía lo pendiente y después lo nuevo: `{type: "msg", mailbox_id, seq, blob_id, data}`.
+3. El cliente responde `{type: "ack", mailbox_id, blob_ids}` tras guardarlo. Lo recibido por WebSocket se confirma por WebSocket: un `ack` HTTP no libera la ventana.
+4. Máximo 64 mensajes o 4 MiB sin confirmar; después, el relay espera.
+5. El cliente renueva con otro `auth` antes de que caduque la sesión; la nueva lista de buzones sustituye a la anterior. Si caduca, el relay cierra con `4401`. Ping cada 30 segundos.
+
+La suscripción se registra antes de leer lo pendiente, para no perder mensajes entre ambos pasos. Cada conexión lee del almacén a partir de su cursor `seq`, así que no envía duplicados. Lo no confirmado se vuelve a entregar al reconectar.
 
 ### 4.3 Log de commits
 
@@ -79,9 +83,9 @@ La suscripción se registra antes de leer lo pendiente, para no perder mensajes 
 |---|---|---|
 | `POST /v1/log` | Sesión | Crea `{log_id, epoch, write_pk, read_token_hash}` |
 | `PUT /v1/log/{log_id}/{epoch}` | Firma | `201`; `200` si es idéntica; `409` con el epoch vigente |
-| `GET /v1/log/{log_id}?from={epoch}` | `read_token` | Lote CBOR de entradas |
+| `GET /v1/log/{log_id}?from={epoch}` | `read_token` | CBOR `{epoch, entries: [{epoch, data, next_write_pk, sig}]}`, máximo 4 MiB; repetir hasta alcanzar `epoch` |
 
-`log_id` son 32 bytes aleatorios. Cuerpo del `PUT`: `{data, next_write_pk, sig}`, con
+`log_id` son 32 bytes aleatorios. Cuerpo del `PUT`: CBOR `{data, next_write_pk, sig}`, con
 
 ```text
 sig = Ed25519(write_sk, "mx/log-append/v1" || 0x00 ||
@@ -101,9 +105,9 @@ Las entradas caducan a los 30 días, pero **el epoch vigente y `write_pk` se con
 
 | Método y ruta | Credencial | Resultado |
 |---|---|---|
-| `PUT /v1/box/{id}/kp` | Sesión | Añade elementos opacos; uno puede ser `last_resort` |
+| `PUT /v1/box/{id}/kp` | Sesión | CBOR `[{data, last_resort}]`. Un `last_resort` nuevo sustituye al anterior |
 | `GET /v1/box/{id}/kp` | Sesión | `{remaining}` |
-| `POST /v1/box/{id}/kp/take` | `send_token` | Entrega y elimina uno, de forma atómica |
+| `POST /v1/box/{id}/kp/take` | `send_token` | Entrega y elimina uno, de forma atómica. Sin de un solo uso, devuelve el `last_resort`; si tampoco hay, `410` |
 
 Máximo 100 elementos de 4 KiB. `take` está limitado a 10 por hora y token, para evitar agotar la reserva. Un buzón de reserva se comparte entre contactos, por lo que ese límite también es común.
 
@@ -166,7 +170,7 @@ APNs queda fuera hasta que exista un cliente iOS: los avisos silenciosos no gara
 ## 7. Retención y borrado
 
 - `ack` hace el mensaje inaccesible en la API al instante.
-- Pebble borra físicamente **al compactar**, no al momento. Se programa una compactación periódica y se documenta un máximo de 24 horas, que debe verificarse con pruebas.
+- Pebble borra físicamente **al compactar**, no al momento. Cada 12 horas se rotan los WAL y se compacta todo; máximo documentado, 24 horas con el relay en marcha. Pebble recicla archivos WAL sin truncarlos, y ahí sobrevivían mensajes borrados: el relay desactiva ese reciclaje y una prueba busca los bytes en disco.
 - El volumen debe estar cifrado y **no** incluirse en copias de seguridad ni instantáneas. En SSD no se garantiza el borrado de bloques.
 - La limpieza por TTL recorre un índice ordenado por caducidad. Las lecturas comprueban siempre la caducidad.
 
@@ -180,14 +184,15 @@ NO DEBEN registrarse rutas completas, IDs, tokens, IP ni cuerpos. Se registran l
 b/{mailbox_id}                      → configuración, contadores
 m/{mailbox_id}/{seq:u64be}          → blob_id, expires_at, datos
 i/{mailbox_id}/{blob_id}            → seq, hash
-k/{mailbox_id}/{n:u64be}            → KeyPackage opaco
+k/{mailbox_id}/{n:u64be}            → expires_at, KeyPackage opaco
+r/{mailbox_id}                      → KeyPackage last_resort
 l/{log_id}                          → epoch, write_pk, read_token_hash
 e/{log_id}/{epoch:u64be}            → entrada
 f/{blob_id}                         → tamaño, expires_at, hash de borrado
 x/{expires_at:u64be}/{clave}        → índice de caducidad
 ```
 
-Los contadores y datos relacionados se actualizan en el mismo batch.
+Las barras son ilustrativas: los componentes tienen ancho fijo y no llevan separador. Los contadores y datos relacionados se actualizan en el mismo batch.
 
 ## 10. Pruebas de aceptación
 

@@ -1,0 +1,256 @@
+# 02 · Protocolo y modelo de amenaza (v2)
+
+Los términos DEBE y NO DEBE son normativos.
+
+## 1. Convenciones
+
+- Estructuras propias en **CBOR determinista** (RFC 8949 §4.2). Los objetos MLS conservan su codificación TLS.
+- Toda firma cubre `etiqueta || 0x00 || CBOR(datos)`. Cada uso tiene su etiqueta, para que una firma no sirva en otro contexto.
+- `H` es SHA-256; `KDF` es HKDF-SHA-256.
+- Los campos o versiones desconocidos en estructuras firmadas se rechazan. Un tipo de evento desconocido se guarda y se muestra como "actualiza la app".
+
+| Uso | Algoritmo |
+|---|---|
+| E2EE | MLS, RFC 9420, `MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519` |
+| Sobre externo | HPKE, RFC 9180: X25519, HKDF-SHA256, ChaCha20-Poly1305 |
+| Log, archivo y adjuntos | XChaCha20-Poly1305 |
+| Firmas propias | Ed25519 |
+| Contraseña elegida por el usuario | Argon2id |
+
+Esta suite no protege contra un adversario cuántico futuro. Por eso `conv_id` es independiente del grupo MLS: permite migrar la conversación a otra suite.
+
+## 2. Identidad
+
+### 2.1 Claves
+
+| Clave | Origen | Dónde vive |
+|---|---|---|
+| Semilla `S` | 256 bits aleatorios, mostrados como 24 palabras BIP-39 | Papel; no se guarda |
+| Identidad `IK` | `KDF(S, "mx/identity/v1")` → Ed25519 | Solo dispositivos administradores |
+| Recuperación `RK` | `KDF(S, "mx/recovery/v1")` → X25519 | La pública, en todos; la privada, solo desde la frase |
+| Dispositivo `DK` | Aleatoria, Ed25519 | Su dispositivo. Es la clave de firma de su hoja MLS |
+| Buzón `BK` / `EK` | Aleatorias, Ed25519 / X25519, por buzón | Su dispositivo |
+
+`user_id = H("mx/user/v1" || 0x00 || IK_pub)`. Ninguna clave se reutiliza para otro propósito.
+
+El primer dispositivo es administrador. Los demás no reciben `IK` salvo decisión explícita. Si se compromete `IK`, no hay revocación posible: el usuario crea otra identidad y sus contactos deben verificarla.
+
+### 2.2 Dispositivos
+
+- `DeviceCert = {v, user_id, ik_pub, device_id, dk_pub, created_at}` firmado por `IK`. Es el contenido de la credencial básica de MLS.
+- `DeviceList = {v, user_id, version, devices[], prev_hash}` firmada por `IK`. `version = max(anterior + 1, segundos Unix)`: solo puede crecer, y tras recuperar la identidad solo con la frase no repite un número ya usado.
+
+Los clientes DEBEN rechazar una hoja MLS cuyo certificado no sea válido, cuya clave no coincida o que no figure en la última lista conocida. Si llegan dos listas distintas con la misma versión, DEBEN bloquear los cambios de dispositivos de ese contacto y avisar. Añadir un dispositivo se muestra en la conversación.
+
+### 2.3 Revocación
+
+1. Un administrador publica una `DeviceList` sin el dispositivo.
+2. Lo elimina de `self_sync` y de todas las conversaciones.
+3. Rota la clave de archivo (§8).
+4. La app pide cambiar las credenciales BYOS, que el dispositivo revocado conocía.
+
+Lo ya descifrado en el dispositivo perdido no se puede recuperar ni borrar a distancia de forma garantizada.
+
+### 2.4 Código de seguridad
+
+`KDF("mx/safety/v1", min(IK_a, IK_b) || max(IK_a, IK_b), 60 bytes)`, dividido en 12 grupos de 5 bytes; cada grupo, módulo 100000, da 5 dígitos. También se muestra como QR. El resultado es igual en ambos lados.
+
+## 3. Direcciones, invitaciones y KeyPackages
+
+### 3.1 Dirección de buzón
+
+`MailboxAddress = {relay_url, mailbox_id, send_token, ek_pub}`
+
+- `mailbox_id = H("mx/box/v1" || 0x00 || BK_pub)`.
+- `send_token`: 32 bytes aleatorios, autoriza solo depósitos. El relay guarda su hash.
+- Cada dispositivo usa un buzón distinto por conversación. Se rota creando otro, anunciándolo con `address.update` y atendiendo el anterior 14 días más.
+
+`relay_url` DEBE ser `https`. El usuario puede permitir `http` solo para direcciones `.onion`, si el cliente admite Tor.
+
+### 3.2 Invitación
+
+`Invite = {v, invite_id, ik_pub, device_list, bundle, expires_at}` firmada por `DK`, donde `bundle = {key_package, mailbox_address}`.
+
+- URI `mexenger://i#<base64url>`. El fragmento evita enviarlo a servidores si se usa una URL web.
+- Es de un solo uso. Tras aceptarla o caducar, se borran el buzón y la clave privada del KeyPackage.
+- Si el QR resulta demasiado denso, se sube la invitación cifrada como blob y el QR lleva ID, clave e `ik_pub`.
+- Quien intercepte un enlace puede usarlo antes o sustituirlo. Escanear en persona autentica al invitador; la autenticación mutua requiere el código de seguridad.
+
+### 3.3 Reserva de KeyPackages
+
+Para que un contacto te añada a un grupo estando offline, cada dispositivo publica una reserva de `bundle` cifrados con una `kp_key` aleatoria que solo conocen sus contactos.
+
+- El relay entrega cada elemento una vez y no puede leer la identidad contenida.
+- Reponer cuando queden menos de 10; objetivo, 30. Validez máxima, 60 días.
+- Un elemento `last_resort` evita quedar inalcanzable. Se sustituye tras usarse y no aporta la misma protección que uno de un solo uso.
+- Al bloquear un contacto se crea una reserva nueva con otra `kp_key` y se comunica al resto.
+
+## 4. Conversaciones MLS
+
+### 4.1 Tipos e identificadores
+
+| Tipo | Miembros | `conv_id` |
+|---|---|---|
+| `direct` | Dispositivos de dos usuarios | `H("mx/direct/v1" ‖ 0x00 ‖ min(user_id) ‖ max(user_id))` |
+| `group` | Dispositivos de varios usuarios | 32 bytes aleatorios |
+| `self_sync` | Dispositivos propios | `H("mx/self/v1" ‖ 0x00 ‖ user_id)` |
+
+`mls_group_id` es aleatorio y puede cambiar sin cambiar `conv_id`. Si dos usuarios crean a la vez su grupo `direct`, ambos conservan el de menor `mls_group_id`. Los mensajes del otro se aceptan, pero no se envían más por él.
+
+### 4.2 Metadatos autenticados
+
+Una extensión de aplicación del GroupContext contiene `{conv_id, type, admins[], log}`, con `log = {relay_url, log_id, read_token}`. Al formar parte del estado MLS, todos validan con los mismos datos.
+
+Un commit solo es válido si:
+
+- Añade o elimina a otros usuarios, o cambia metadatos, y su autor es administrador; o
+- Añade o elimina dispositivos **del propio autor** de acuerdo con su `DeviceList`; o
+- Solo renueva las claves del autor.
+
+En `direct`, ambos usuarios son administradores, pero no se admite un tercero. Se usan commits con propuestas incluidas; no se aceptan propuestas sueltas en v1. Un miembro que quiere salir envía el evento `conv.leave` y un administrador lo elimina.
+
+### 4.3 Log de commits
+
+El log ordena los cambios. La entrada `n` contiene el commit que lleva del epoch `n` al `n+1`.
+
+Con el exportador MLS del epoch `n` se derivan:
+
+- `log_enc_n = MLS-Exporter("mx/log-enc/v1", "", 32)`: cifra la entrada `n`.
+- `log_sign_n = MLS-Exporter("mx/log-write/v1", "", 32)`: semilla Ed25519 que autoriza escribirla.
+
+La entrada incluye `next_write_pk`, la clave pública de `log_sign_{n+1}`, que el autor deriva de su commit pendiente. El relay acepta la entrada `n` solo si no existe y la firma corresponde a la clave vigente. Así, un miembro eliminado no puede escribir en epochs posteriores.
+
+Reglas:
+
+- El commit pendiente y los bytes exactos de la entrada se guardan **antes** de publicar.
+- NO DEBE aplicarse el commit propio hasta recibir `201` o `200`.
+- El Welcome se envía después de esa confirmación.
+- Al menos cada 7 días de actividad, cada dispositivo renueva sus claves con un commit.
+
+**Límite conocido:** un miembro actual malicioso puede publicar una entrada inválida y bloquear el grupo. Todos la rechazan igual, así que no hay bifurcación, y un administrador ejecuta un reinicio.
+
+**Reinicio:** un administrador crea otro grupo MLS y log con el mismo `conv_id`, indica el grupo reemplazado y vuelve a añadir a los miembros. Los clientes verifican que el autor era administrador del anterior. También se usa si el relay desaparece o un miembro estuvo ausente más de 30 días. En este último caso basta con eliminarlo y añadirlo.
+
+### 4.4 Configuración MLS
+
+- `max_past_epochs = 5`. El valor por defecto de OpenMLS es 0 y perdería mensajes en tránsito durante un cambio.
+- Tolerancia de desorden inicial: 64 mensajes; avance máximo: 2000. Los valores por defecto son 5 y 1000. Aumentarlos retiene claves más tiempo.
+- Mensajes de aplicación y commits como `PrivateMessage`.
+- El estado MLS NO DEBE copiarse, exportarse ni restaurarse. Restaurarlo puede reutilizar claves y nonces.
+
+## 5. Sobre externo
+
+`PrivateMessage` deja visibles `group_id` y `epoch`. Por eso todo depósito va dentro de un sobre distinto por destinatario:
+
+```text
+Envelope = 0x01 || enc (32 B) || HPKE.Seal(ek_pub, info="mx/env/v1", aad=mailbox_id, Padded)
+Padded   = CBOR({kind, body}) || 0x80 || 0x00...
+kind     = "mls" | "welcome" | "rejoin" | "log-hint"
+```
+
+- Tamaño total del `Envelope`: exactamente 1, 4, 16, 64 o 256 KiB.
+- `welcome` lleva Welcome, árbol MLS, buzones de los miembros y listas de dispositivos. Si no cabe, el contenido va en un blob cifrado.
+- HPKE no autentica al emisor. La autenticidad procede de MLS o, en `rejoin`, de la firma de `IK`.
+- `log-hint` está vacío e indica que se consulte el log. No está autenticado: solo provoca una lectura, como máximo una por minuto y conversación.
+- `rejoin` contiene `{conv_id, device_list, bundle, issued_at, nonce}`. Se rechaza si tiene más de 14 días o se repite el nonce.
+
+## 6. Eventos
+
+### 6.1 Formato
+
+```text
+Event = {v, event_id, conv_id, author_user, author_device, device_seq, hlc, type, body}
+```
+
+- `event_id`: UUIDv7. El reenvío conserva el mismo ID.
+- `device_seq`: contador por dispositivo y conversación, sin huecos. Permite detectar pérdidas.
+- El receptor DEBE comprobar que `author_user`, `author_device` y `conv_id` coinciden con la hoja MLS y el grupo que cifraron el mensaje.
+
+### 6.2 Orden
+
+El HLC son 48 bits de milisegundos y 16 de contador, codificados en 16 dígitos hexadecimales. El orden total es `(hlc, author_device, event_id)`.
+
+Un HLC más de 5 minutos por delante del reloj local no hace avanzar el reloj propio. El evento conserva su valor original para que todos ordenen igual; la UI muestra la hora de recepción.
+
+### 6.3 Tipos y convergencia
+
+| Tipo | Regla |
+|---|---|
+| `message.text`, `message.media` | Unión por `event_id` |
+| `message.edit` | Solo el autor; gana el mayor orden |
+| `message.delete` | Solo el autor; prevalece siempre, aunque llegue antes que el mensaje |
+| `reaction` | Último valor por `(mensaje, usuario)` |
+| `receipt` | `delivered` < `read`; el estado nunca retrocede |
+| `message.resend`, `media.request` | Petición; no se muestra |
+| `conv.meta` | Título e imagen; solo administradores; gana el mayor orden |
+| `conv.leave`, `device.list`, `address.update`, `kp.pool` | Control |
+| `self.*` | Solo en `self_sync`: contactos, lectura, ajustes, claves de archivo |
+
+Un evento que llega antes que su objetivo se guarda y se aplica después. Al procesar un borrado se vacía el contenido del mensaje y sus ediciones, y se elimina el adjunto local. Es una petición a clientes honestos, no una garantía.
+
+### 6.4 Entrega y reenvío
+
+- Cada dispositivo acusa por lotes. Los acuses no se acusan. `read` es opcional y recíproco.
+- Al detectar un hueco en `device_seq`, el receptor espera 1 minuto y envía `message.resend`.
+- El autor vuelve a cifrar el evento original para ese dispositivo si era miembro cuando se creó. NO DEBE reenviar eventos anteriores a su incorporación.
+- Sin acuse a los 14 días, el mensaje pasa a `expired` y la UI ofrece reenviar.
+
+## 7. Adjuntos
+
+- Clave aleatoria de 32 bytes por archivo. Cada trozo usa nonce aleatorio de 24 bytes y AAD `("mx/media/v1", file_id, índice, total)`.
+- El evento incluye `{file_id, chunks[], key, size, sha256, mime, name, thumbnail}`. La miniatura ocupa como máximo 16 KiB.
+- El último trozo se rellena hasta 64 KiB o múltiplo; el tamaño real va dentro del evento.
+- El receptor verifica trozos, total y hash antes de mostrar el archivo. `mime` y `name` no son confiables: se sanean y no se abre nada automáticamente.
+- Se eliminan metadatos EXIF por defecto.
+
+## 8. Archivo BYOS
+
+```text
+mexenger/v1/{archive_id}/
+├── keys/{ak_id}                     # Clave de archivo sellada a RK_pub
+├── log/{device_tag}/{seq:016}.seg   # Eventos, inmutable
+└── media/{media_tag}                # Adjuntos
+```
+
+- `AK` es aleatoria y tiene versión. Se comparte por `self_sync` y se sella con HPKE a `RK_pub`; por eso rotarla no exige introducir la frase.
+- `archive_id` se deriva de `RK_pub`. Las etiquetas son HMAC bajo una clave derivada de la primera `AK`, sin identificadores reales.
+- Cada segmento usa XChaCha20-Poly1305 con clave derivada de `AK`, nonce aleatorio y AAD `{archive_id, device_tag, seq, ak_id, prev_hash}`.
+- Un dispositivo solo escribe en su carpeta. No hay archivos compartidos que sobrescribir.
+- Sube los eventos que tenga y no haya visto en segmentos ajenos. Los duplicados son inocuos.
+- `self_sync` anuncia la última secuencia y hash por dispositivo para detectar retrocesos. Tras perder todos los dispositivos, un archivo antiguo pero íntegro no puede distinguirse del más reciente.
+- Los borrados se aplican compactando segmentos: primero se sube el sustituto y se anuncia, luego se elimina el original. El versionado del proveedor puede conservar copias.
+- Contactos y buzones ajenos se archivan como eventos `self.*`, necesarios para `rejoin`.
+- **Nunca** se archivan estado MLS, `IK`, `DK` ni claves de buzón.
+
+## 9. Modelo de amenaza
+
+### 9.1 Qué protege
+
+| Adversario | Protegido | No protegido |
+|---|---|---|
+| Red | Contenido y rutas (TLS) | IP del relay, volumen, horarios |
+| Relay malicioso | Contenido, nombres, identidades, `group_id` MLS | IP, horarios, tamaño por rangos, retener o borrar mensajes |
+| Proveedor BYOS | Contenido, contactos | Tamaño, horarios, cuenta, borrar datos |
+| Google (FCM) | Contenido, emisor, buzón | Que esta app recibió un aviso y cuándo |
+| Pasarela push | Contenido y buzón | Token FCM, relay y horario |
+| Contacto malicioso | Otras conversaciones | Lo que recibe, capturas, reenvíos |
+| Ladrón con dispositivo apagado | Base de datos | Depende del bloqueo y del almacén de claves |
+| Malware en dispositivo desbloqueado | — | Todo |
+
+### 9.2 Metadatos que el relay puede inferir
+
+- Los buzones consultados en una misma sesión o desde una misma IP pertenecen probablemente al mismo dispositivo. Separarlos limita spam y correlación entre contactos, **no** oculta esto al relay.
+- Quienes leen un mismo `log_id` participan probablemente en la misma conversación. Es el precio de ordenar commits.
+- Depósitos simultáneos de una IP en varios buzones sugieren un grupo.
+
+Mitigaciones: autohospedar, usar relays distintos, VPN o Tor. No se ofrece anonimato de red.
+
+### 9.3 Fuera de alcance en v1
+
+Anonimato frente a un observador global, negación plausible, resistencia postcuántica y protección ante un sistema operativo comprometido.
+
+## 10. Antes de congelar el formato
+
+- Vectores de prueba para derivaciones, sobre, log, segmento y código de seguridad.
+- Revisión independiente de §4.3, la parte menos convencional.
+- Medir el tamaño real de invitación y Welcome con 100 hojas.

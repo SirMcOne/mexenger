@@ -49,6 +49,7 @@ android {
         warningsAsErrors = true
         // Las versiones se actualizan aparte, no al compilar.
         disable += setOf("GradleDependency", "NewerVersionAvailable", "AndroidGradlePluginVersion", "OldTargetApi")
+        disable += "ChromeOsAbiSupport" // No sabe leer mx.abis, que incluye x86_64.
     }
 }
 

@@ -16,6 +16,7 @@ go build -o relay ./cmd/relay
 - Sin `-tls-cert` y `-tls-key`, hay que ponerlo detrás de un proxy con TLS y declarar este en `-trusted-proxies`. Sin eso, todos los clientes comparten el límite por IP.
 - `RELAY_ACCESS_CODE` exige un código (`X-Access-Code`) para crear buzones y logs.
 - Salud y métricas: `127.0.0.1:9090/healthz` y `/metrics`. No exponer.
+- `-insecure-no-limits` es solo para pruebas.
 - No incluir `-data` en copias de seguridad ni instantáneas.
 
 ## Pruebas

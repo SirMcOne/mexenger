@@ -2,6 +2,8 @@
 
 Los términos DEBE y NO DEBE son normativos.
 
+**Estado:** `core-rs` implementa el chat 1-a-1 con un dispositivo por usuario. Pendiente: varios dispositivos (§2.3, §3.3), grupos, reinicio de grupo (§4.3), `rejoin`, adjuntos (§7) y archivo BYOS (§8).
+
 ## 1. Convenciones
 
 - Estructuras propias en **CBOR determinista** (RFC 8949 §4.2). Los objetos MLS conservan su codificación TLS.
@@ -69,11 +71,11 @@ Lo ya descifrado en el dispositivo perdido no se puede recuperar ni borrar a dis
 
 ### 3.2 Invitación
 
-`Invite = {v, invite_id, ik_pub, device_list, bundle, expires_at}` firmada por `DK`, donde `bundle = {key_package, mailbox_address}`.
+`Invite = {v, invite_id, name, ik_pub, device_list, bundle, expires_at}` firmada por `DK`, donde `bundle = {key_package, mailbox_address}`.
 
 - URI `mexenger://i#<base64url>`. El fragmento evita enviarlo a servidores si se usa una URL web.
-- Es de un solo uso. Tras aceptarla o caducar, se borran el buzón y la clave privada del KeyPackage.
-- Si el QR resulta demasiado denso, se sube la invitación cifrada como blob y el QR lleva ID, clave e `ik_pub`.
+- Es de un solo uso: el KeyPackage solo admite un Welcome. Su buzón pasa a ser el de la conversación; al aceptar la solicitud se anuncia otro con `address.update` y el primero se retira a los 14 días. Si caduca sin usarse, se borran buzón y clave privada.
+- Ocupa unos 1.500 caracteres: un QR denso. Si resulta poco legible, se sube la invitación cifrada como blob y el QR lleva ID, clave e `ik_pub`.
 - Quien intercepte un enlace puede usarlo antes o sustituirlo. Escanear en persona autentica al invitador; la autenticación mutua requiere el código de seguridad.
 
 ### 3.3 Reserva de KeyPackages
@@ -95,7 +97,7 @@ Para que un contacto te añada a un grupo estando offline, cada dispositivo publ
 | `group` | Dispositivos de varios usuarios | 32 bytes aleatorios |
 | `self_sync` | Dispositivos propios | `H("mx/self/v1" ‖ 0x00 ‖ user_id)` |
 
-`mls_group_id` es aleatorio y puede cambiar sin cambiar `conv_id`. Si dos usuarios crean a la vez su grupo `direct`, ambos conservan el de menor `mls_group_id`. Los mensajes del otro se aceptan, pero no se envían más por él.
+`mls_group_id` son 32 bytes aleatorios y puede cambiar sin cambiar `conv_id`. Si dos usuarios crean a la vez su grupo `direct`, ambos conservan el de menor `mls_group_id`. Los mensajes del otro se aceptan, pero no se envían más por él.
 
 ### 4.2 Metadatos autenticados
 
@@ -113,10 +115,14 @@ En `direct`, ambos usuarios son administradores, pero no se admite un tercero. S
 
 El log ordena los cambios. La entrada `n` contiene el commit que lleva del epoch `n` al `n+1`.
 
+El commit que crea el grupo y añade al primer miembro no pasa por el log, porque nadie puede competir con él. El log se da de alta en el epoch resultante.
+
 Con el exportador MLS del epoch `n` se derivan:
 
 - `log_enc_n = MLS-Exporter("mx/log-enc/v1", "", 32)`: cifra la entrada `n`.
 - `log_sign_n = MLS-Exporter("mx/log-write/v1", "", 32)`: semilla Ed25519 que autoriza escribirla.
+
+El dato cifrado es `0x01 || nonce (24 B) || XChaCha20-Poly1305(log_enc_n, aad=CBOR([log_id, n]), commit con el relleno de §5)`.
 
 La entrada incluye `next_write_pk`, la clave pública de `log_sign_{n+1}`, que el autor deriva de su commit pendiente. El relay acepta la entrada `n` solo si no existe y la firma corresponde a la clave vigente. Así, un miembro eliminado no puede escribir en epochs posteriores.
 
@@ -149,7 +155,7 @@ kind     = "mls" | "welcome" | "rejoin" | "log-hint"
 ```
 
 - Tamaño total del `Envelope`: exactamente 1, 4, 16, 64 o 256 KiB.
-- `welcome` lleva Welcome, árbol MLS, buzones de los miembros y listas de dispositivos. Si no cabe, el contenido va en un blob cifrado.
+- `welcome` lleva el nombre de quien invita, el Welcome (con el árbol MLS incluido), los buzones de los miembros y las listas de dispositivos. Si no cabe, el contenido va en un blob cifrado.
 - HPKE no autentica al emisor. La autenticidad procede de MLS o, en `rejoin`, de la firma de `IK`.
 - `log-hint` está vacío e indica que se consulte el log. No está autenticado: solo provoca una lectura, como máximo una por minuto y conversación.
 - `rejoin` contiene `{conv_id, device_list, bundle, issued_at, nonce}`. Se rechaza si tiene más de 14 días o se repite el nonce.
@@ -163,7 +169,9 @@ Event = {v, event_id, conv_id, author_user, author_device, device_seq, hlc, type
 ```
 
 - `event_id`: UUIDv7. El reenvío conserva el mismo ID.
-- `device_seq`: contador por dispositivo y conversación, sin huecos. Permite detectar pérdidas.
+- `device_seq`: contador por dispositivo y conversación, desde 1 y sin huecos. Permite detectar pérdidas. Los eventos efímeros (`receipt`, `message.resend`) usan 0 y no se guardan.
+- `body`: bytes con el CBOR propio del tipo, o nulo si el autor ya eliminó el contenido.
+- Los `device_id` DEBEN ser únicos en el grupo: si no, un miembro podría ocupar la secuencia de otro.
 - El receptor DEBE comprobar que `author_user`, `author_device` y `conv_id` coinciden con la hoja MLS y el grupo que cifraron el mensaje.
 
 ### 6.2 Orden

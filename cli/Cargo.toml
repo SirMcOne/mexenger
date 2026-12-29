@@ -1,0 +1,10 @@
+[package]
+name = "mx"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+core-rs = { path = "../core-rs" }
+getrandom = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal"] }

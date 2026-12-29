@@ -37,6 +37,7 @@ func run(args []string) error {
 	name := fs.String("name", "", "nombre visible")
 	cert := fs.String("tls-cert", "", "certificado TLS; sin él se espera un proxy inverso")
 	keyFile := fs.String("tls-key", "", "clave TLS")
+	noLimits := fs.Bool("insecure-no-limits", false, "desactiva los límites de frecuencia; solo para pruebas")
 	proxies := fs.String("trusted-proxies", "", "prefijos CIDR separados por comas")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -48,6 +49,11 @@ func run(args []string) error {
 		return errors.New("-tls-cert y -tls-key van juntos")
 	}
 	cfg := api.Config{Host: *host, Name: *name, AccessCode: os.Getenv("RELAY_ACCESS_CODE")}
+	if *noLimits {
+		const n = 1 << 30
+		cfg.Limits = api.Limits{RequestsPerMinIP: n, AuthPerMinIP: n, DepositsPerMinIP: n, DepositsPerMinBox: n,
+			CreatesPerDayIP: n, KeyPackagesPerHour: n, WebSocketsPerIP: n}
+	}
 	for _, p := range strings.Split(*proxies, ",") {
 		if p = strings.TrimSpace(p); p == "" {
 			continue

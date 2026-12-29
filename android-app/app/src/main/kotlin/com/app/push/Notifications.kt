@@ -48,7 +48,11 @@ class Notifications(private val context: Context) {
             val n = c.unread.toInt()
             val text = when {
                 // Lo que escribe un desconocido solo se ve al abrir la solicitud.
-                request -> context.getString(R.string.new_request)
+                request -> context.getString(if (c.peer == null) R.string.group_request else R.string.new_request)
+                n == 1 && c.peer == null -> {
+                    val author = core.messages(c.convId, null, 20u).firstOrNull { it.author != null }?.author?.name
+                    listOfNotNull(author, c.preview).joinToString(": ")
+                }
                 n == 1 -> c.preview ?: continue
                 else -> context.resources.getQuantityString(R.plurals.new_messages, n, n)
             }

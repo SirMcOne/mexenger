@@ -81,6 +81,9 @@ pub struct Net {
     pub tamper: AtomicBool,
     /// El relay no admite más adjuntos.
     pub blobs_full: AtomicBool,
+    /// Logs que ha consultado, y los que el relay dice no tener ya.
+    pub logs: Mutex<BTreeSet<String>>,
+    pub logs_gone: Mutex<BTreeSet<String>>,
     /// Peticiones de adjuntos por método.
     pub blob_puts: AtomicU64,
     pub blob_gets: AtomicU64,
@@ -152,6 +155,12 @@ impl Transport for Faulty {
             url.replace_range(url.len() - 1.., c);
             let copy = Request { method: r.method.clone(), url, bearer: r.bearer.clone(), headers: vec![], body: r.body.clone() };
             self.0.send(copy).await?;
+        }
+        if let Some(log) = r.url.split_once("/v1/log/").map(|x| x.1.split(['/', '?']).next().unwrap().to_string()) {
+            n.logs.lock().unwrap().insert(log.clone());
+            if n.logs_gone.lock().unwrap().contains(&log) {
+                return Ok(Response { status: 410, ..Default::default() });
+            }
         }
         let (blob, put) = (r.url.contains("/v1/blob/"), r.method == "PUT");
         if blob {
@@ -235,7 +244,14 @@ impl Node {
     }
     pub fn restart(&mut self) {
         self.e = None;
-        self.e = Some(Engine::open(&self.dir.path().join("db"), &[7; 32], self.options()).unwrap());
+        // Lanzar un proceso a la vez (otro relay) hereda el cerrojo un instante.
+        for _ in 0..100 {
+            match Engine::open(&self.dir.path().join("db"), &[7; 32], self.options()) {
+                Err(CoreError::Locked) => std::thread::sleep(Duration::from_millis(20)),
+                e => return self.e = Some(e.unwrap()),
+            }
+        }
+        panic!("la base sigue abierta");
     }
     /// Repite una operación idempotente, reabriendo tras un cierre simulado.
     pub async fn sync(&mut self) -> SyncSummary {
@@ -308,4 +324,43 @@ pub async fn pair(url: &str, skew: (i64, i64)) -> (Node, Node, Id32) {
     a.accept_contact(c).unwrap();
     settle(&mut a, &mut b).await;
     (a, b, c)
+}
+
+// ---- Varios dispositivos ----
+
+pub fn blank(name: &str, url: &str, clock: &Arc<AtomicI64>, skew: i64) -> Node {
+    let mut n = Node::empty(clock, skew);
+    n.e = Some(Engine::link(&n.dir.path().join("db"), &[7; 32], name, url, None, n.options()).unwrap());
+    n
+}
+
+pub async fn link_uri(n: &mut Node) -> String {
+    loop {
+        match n.link_uri().await {
+            Ok(u) => return u,
+            Err(CoreError::Injected) => n.restart(),
+            Err(CoreError::Network) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+pub async fn rounds(n: usize, nodes: &mut [&mut Node]) {
+    for _ in 0..n {
+        for x in nodes.iter_mut() {
+            x.sync().await;
+        }
+    }
+}
+
+/// Vincula un dispositivo nuevo a la cuenta de `admin`.
+pub async fn add_device(admin: &mut Node, name: &str, url: &str) -> Node {
+    let mut n = blank(name, url, &admin.clock.clone(), 0);
+    assert_eq!(n.status().unwrap(), DeviceStatus::Linking);
+    let uri = link_uri(&mut n).await;
+    assert_eq!(admin.inspect_link(&uri).unwrap().name, name);
+    admin.approve_device(&uri).unwrap();
+    rounds(4, &mut [admin, &mut n]).await;
+    assert_eq!(n.status().unwrap(), DeviceStatus::Ready);
+    n
 }

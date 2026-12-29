@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::identity::{self_conv_id, MAX_DEVICES};
+use crate::mls::{OwnDevices, Plan, MAX_LEAVES};
 use openmls::prelude::KeyPackage;
 
 const LINK_URI: &str = "mexenger://d#";
@@ -95,6 +96,8 @@ struct DeviceName {
 pub(super) struct OwnInfo {
     contact: Option<SharedContact>,
     devices: Vec<DeviceName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<groups::SharedGroup>,
 }
 /// Commit propio pendiente que cambia dispositivos.
 #[derive(Serialize, Deserialize)]
@@ -358,7 +361,7 @@ impl Engine {
         let d = Device::load(&p, &me.dk_pub, me.cert.clone())?;
         let mut key_packages = Vec::new();
         for _ in 0..n {
-            let (kp, r) = mls::key_package(&p, &d, now, (SPARE_LIFE / DAY) as u64)?;
+            let (kp, r) = mls::key_package(&p, &d, now, (SPARE_LIFE / DAY) as u64, false)?;
             t.execute("INSERT INTO spare_kps (kp_ref, for_device, created_at) VALUES (?,?,?)", params![r, to, now])?;
             key_packages.push(serde_bytes::ByteBuf::from(kp));
         }
@@ -493,6 +496,9 @@ impl Engine {
         drop_spares(t, rows(t, "SELECT kp_ref FROM spare_kps", [], |r| r.get(0))?)?;
         self.forget_archive(t)?;
         media::stop_media(t)?;
+        pool::drop_pool(t)?;
+        t.execute("DELETE FROM group_ops", [])?;
+        t.execute("DELETE FROM taken_kps", [])?;
         self.changed(Change::Conversations);
         Ok(())
     }
@@ -530,16 +536,24 @@ impl Engine {
             let want: Vec<_> = list.devices.iter().copied().filter(|d| *d != me.device_id).collect();
             let extra: Vec<_> = have.iter().copied().filter(|d| !want.contains(d)).collect();
             let missing: Vec<_> = want.into_iter().filter(|d| active && !have.contains(d)).collect();
+            let mut busy = false;
             if !extra.is_empty() || !missing.is_empty() {
-                any |= self.tx(|t| self.prepare_devices(t, &g, &extra, &missing))?;
+                busy = self.tx(|t| self.prepare_devices(t, &g, &extra, &missing))?;
             }
+            // Un commit cada vez: primero, los dispositivos propios.
+            if !busy && active && self.read(|c| Ok(groups::has_ops(c, &g.conv)? && is_current(c, &g)?))? {
+                busy = self.tx(|t| self.prepare_members(t, &g))?;
+            }
+            any |= busy;
         }
         Ok(any)
     }
 
     fn prepare_devices(&self, t: &Connection, g: &Group, remove: &[Id16], missing: &[Id16]) -> Result<bool> {
         let me = me(t)?;
-        let spares = self.take_spares(t, &me, missing)?;
+        let mut spares = self.take_spares(t, &me, missing)?;
+        let have: usize = t.query_row("SELECT count(*) + 1 FROM peer_mailboxes WHERE group_id = ?", [g.id], |r| r.get::<_, i64>(0))? as usize;
+        spares.truncate((MAX_LEAVES + remove.len()).saturating_sub(have));
         if spares.is_empty() && remove.is_empty() {
             return Ok(false); // Aún no hay reservas de ese dispositivo.
         }
@@ -552,9 +566,9 @@ impl Engine {
             kps.push(s.kp);
         }
         let change = DeviceChange { v: 1, list: decode(&me.list)?, added };
-        let c = mls::prepare_commit(&p, &d, &mut mls::load(&p, &g.id)?, &g.log_id, Some(&change), kps, remove)?;
+        let c = mls::prepare_commit(&p, &d, &mut mls::load(&p, &g.id)?, &g.log_id, Plan { aad: encode(&change), adds: kps, remove, meta: None })?;
         let x = Pending { change, removed: remove.to_vec() };
-        save_commit(t, g, &c, Some(encode(&x)))?;
+        save_commit(t, g, &c, Some(encode(&x)), false)?;
         Ok(true)
     }
 
@@ -566,7 +580,8 @@ impl Engine {
             return Ok(());
         }
         t.execute("INSERT OR IGNORE INTO conversations (conv_id, conv_type) VALUES (?, 'self_sync')", [conv])?;
-        self.create_group(t, &me, conv, "self_sync", vec![me.user_id], vec![decode(&me.list)?], spares, None)?;
+        let what = NewGroup { kind: "self_sync", admins: vec![me.user_id], title: None, replaces: None };
+        self.start_group(t, &me, conv, what, vec![decode(&me.list)?], spares, None)?;
         self.share_all(t)?;
         self.changed(Change::Devices);
         Ok(())
@@ -577,7 +592,7 @@ impl Engine {
         let (me, x): (Me, Pending) = (me(t)?, decode(change)?);
         t.execute("DELETE FROM sibling_kps WHERE reserved_by = ?", [g.id])?;
         let added = x.change.added.clone();
-        self.on_devices_changed(t, g, &Applied { author: me.user_id, change: x.change, removed: x.removed })?;
+        self.on_devices_changed(t, g, &OwnDevices { author: me.user_id, change: x.change, removed: x.removed })?;
         if let Some(w) = welcome {
             self.send_welcome(t, &me, g, &w, &added)?;
             if g.conv == self_conv_id(&me.user_id) {
@@ -587,8 +602,8 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn on_devices_changed(&self, t: &Connection, g: &Group, a: &Applied) -> Result<()> {
-        let (me, now) = (me(t)?, self.now());
+    pub(super) fn on_devices_changed(&self, t: &Connection, g: &Group, a: &OwnDevices) -> Result<()> {
+        let me = me(t)?;
         let raw = encode(&a.change.list);
         put_list(t, &g.id, &a.author, &raw)?;
         for d in &a.removed {
@@ -608,22 +623,27 @@ impl Engine {
             return Ok(());
         }
         let v = a.change.list.peek::<DeviceList>()?.version as i64;
-        t.execute(
-            "UPDATE contacts SET device_list = ?1, device_list_version = ?2 WHERE user_id = ?3 AND device_list_version < ?2",
-            params![raw, v, a.author],
-        )?;
+        for table in ["contacts", "people"] {
+            t.execute(
+                &format!("UPDATE {table} SET device_list = ?1, device_list_version = ?2 WHERE user_id = ?3 AND device_list_version < ?2"),
+                params![raw, v, a.author],
+            )?;
+        }
         let added = a.change.added.iter().map(|_| "device_added");
         for kind in added.chain(a.removed.iter().map(|_| "device_removed")) {
-            self.notice(t, &g.conv, kind, now)?;
+            self.notice(t, &g.conv, kind, Some(&a.author), None, None)?;
         }
         self.changed(Change::Messages(g.conv));
         Ok(())
     }
 
-    pub(super) fn notice(&self, t: &Connection, conv: &Id32, kind: &str, now: i64) -> Result<()> {
+    pub(super) fn notice(
+        &self, t: &Connection, conv: &Id32, kind: &str, actor: Option<&Id32>, subject: Option<&Id32>, title: Option<&str>,
+    ) -> Result<()> {
+        let now = self.now();
         t.execute(
-            "INSERT INTO notices (notice_id, conv_id, order_key, kind, at) VALUES (?,?,?,?,?)",
-            params![Id16::random(), conv, events::stamp(t, now, &me(t)?.device_id)?, kind, now],
+            "INSERT INTO notices (notice_id, conv_id, order_key, kind, actor, subject, title, at) VALUES (?,?,?,?,?,?,?,?)",
+            params![Id16::random(), conv, events::stamp(t, now, &me(t)?.device_id)?, kind, actor, subject, title, now],
         )?;
         Ok(())
     }
@@ -663,6 +683,7 @@ impl Engine {
             let part = users.by_ref().take(50).filter_map(|u| shared_contact(t, &u).transpose());
             self.share(t, part.collect::<Result<_>>()?)?;
         }
+        self.share_groups(t)?;
         self.share_archive(t)
     }
 
@@ -673,6 +694,7 @@ impl Engine {
             devices: rows(t, "SELECT device_id, name, added_at FROM own_devices", [], |r| {
                 Ok(DeviceName { device_id: r.get(0)?, name: r.get(1)?, added_at: r.get(2)? })
             })?,
+            group: if groups::is_group(t, conv)? { Some(groups::shared_group(t, conv)?) } else { None },
         })
     }
 
@@ -685,6 +707,17 @@ impl Engine {
         match (o.contact, peer) {
             (Some(c), Some(u)) if identity::user_id(&c.ik_pub) == *u => self.on_contact(t, c),
             (None, None) => Ok(()),
+            _ => Err(CoreError::Invalid("welcome")),
+        }
+    }
+
+    pub(super) fn on_own_group_info(&self, t: &Connection, o: OwnInfo, list: &Signed) -> Result<groups::SharedGroup> {
+        self.set_own_list(t, list)?;
+        for d in &o.devices {
+            self.on_device_name(t, d)?;
+        }
+        match (o.contact, o.group) {
+            (None, Some(g)) => Ok(g),
             _ => Err(CoreError::Invalid("welcome")),
         }
     }
@@ -715,6 +748,11 @@ impl Engine {
                 }
                 self.on_device_name(t, &d)?;
                 self.changed(Change::Devices);
+            }
+            events::SELF_GROUPS => {
+                for g in decode::<Vec<groups::SharedGroup>>(body)? {
+                    self.on_shared_group(t, &g)?;
+                }
             }
             events::SELF_ARCHIVE => self.on_shared_archive(t, body)?,
             events::SELF_KP => self.store_spares(t, &e.author_device, decode(body)?)?,
@@ -816,6 +854,9 @@ impl Engine {
             "blocked" => {
                 t.execute("DELETE FROM pending_receipts WHERE conv_id = ?", [conv])?;
                 t.execute("UPDATE media SET job = NULL WHERE conv_id = ? AND job = 'down'", [conv])?;
+                if !groups::is_group(t, conv)? {
+                    self.rotate_pool(t)?;
+                }
             }
             _ => {}
         }
@@ -894,7 +935,7 @@ fn address_where(c: &Connection, cond: &str, p: impl rusqlite::Params) -> Result
     })
     .optional()?)
 }
-fn address(c: &Connection, id: &Id32) -> Result<Option<MailboxAddress>> {
+pub(super) fn address(c: &Connection, id: &Id32) -> Result<Option<MailboxAddress>> {
     address_where(c, "mailbox_id = ?", [id])
 }
 fn lobby_address(c: &Connection) -> Result<Option<MailboxAddress>> {
@@ -904,8 +945,16 @@ fn lobby_address(c: &Connection) -> Result<Option<MailboxAddress>> {
 pub(super) fn group_address(c: &Connection, g: &Id32) -> Result<MailboxAddress> {
     match address_where(c, "group_id = ? AND announce = 0 AND retire_at IS NULL", [g])? {
         Some(a) => Ok(a),
-        None => lobby_address(c)?.ok_or(CoreError::NotFound),
+        None => match lobby_address(c)? {
+            Some(a) => Ok(a),
+            None => address_where(c, "pool = 2", [])?.ok_or(CoreError::NotFound),
+        },
     }
+}
+
+/// Grupo por el que se envía en su conversación.
+fn is_current(c: &Connection, g: &Group) -> Result<bool> {
+    Ok(Group::active(c, &g.conv)?.is_some_and(|a| a.id == g.id))
 }
 
 /// Hermanos que figuran en un grupo.

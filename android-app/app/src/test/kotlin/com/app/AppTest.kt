@@ -25,13 +25,14 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.startup.InitializationProvider
+import com.app.core.ContactState
 import com.app.core.Core
 import com.app.core.DeviceStatus
 import com.app.core.FileSource
 import com.app.core.FileState
 import com.app.core.createCore
 import com.app.core.generatePhrase
-import com.app.core.Notice
+import com.app.core.NoticeKind
 import com.app.core.Storage
 import com.app.core.linkCore
 import com.app.data.DbKey
@@ -154,7 +155,7 @@ class AppTest {
         alicia.approveDevice(code)
         until(alicia, bruno) { ui.onAllNodesWithText("Bruno").fetchSemanticsNodes().isNotEmpty() }
         // Bruno solo escribe al dispositivo nuevo desde que sabe de él.
-        until(bruno, alicia) { bruno.messages(conv, null, 10u).any { it.notice == Notice.DEVICE_ADDED } }
+        until(bruno, alicia) { bruno.messages(conv, null, 10u).any { it.notice?.kind == NoticeKind.DEVICE_ADDED } }
         bruno.sendText(conv, "a los dos")
         until(bruno) { ui.onAllNodesWithText("a los dos").fetchSemanticsNodes().isNotEmpty() }
         tap("Bruno")
@@ -260,6 +261,97 @@ class AppTest {
         until(portatil) { portatil.status() == DeviceStatus.REVOKED }
         ui.waitUntil(15_000) { ui.onAllNodesWithText("Portátil").fetchSemanticsNodes().isEmpty() }
         portatil.close()
+    }
+
+    /** La app crea un grupo, lo administra y sale de él. */
+    @Test
+    fun managesGroup() {
+        ui.createIdentity(relay.url)
+        val mine = app.session.core.value!!
+        val names = listOf("Bruno", "Carla")
+        val others = names.map { core(it) }
+        val (bruno, carla) = others
+        for (c in others) {
+            val conv = c.acceptInvite(runBlocking { mine.createInvite() })
+            until(c) { mine.conversations().any { it.convId == conv } }
+            mine.acceptContact(conv)
+        }
+        wait("Carla")
+        tap("Nuevo grupo")
+        ui.type("Nombre del grupo", "Excursión")
+        tap("Bruno")
+        tap("Carla")
+        shot("15-nuevo-grupo")
+        ui.onNode(hasText("Crear grupo") and hasClickAction()).performScrollTo().performClick()
+        wait("Creaste el grupo")
+        until(bruno, carla) { others.all { c -> c.conversations().any { it.peer == null } } }
+        val g = bruno.conversations().single { it.peer == null }.convId
+        for (c in others) {
+            assertEquals(ContactState.REQUESTED, c.conversations().single { it.convId == g }.contact)
+            c.acceptContact(g)
+        }
+        bruno.sendText(g, "¿Quedamos a las nueve?")
+        until(bruno, carla) { ui.onAllNodesWithText("¿Quedamos a las nueve?").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(hasSetTextAction()).performTextInput("Perfecto")
+        ui.onNodeWithText("Enviar").performClick()
+        until(bruno, carla) { others.all { c -> c.messages(g, null, 10u).any { it.text == "Perfecto" && it.author?.name == "Alicia" } } }
+        bruno.markRead(g)
+        until(bruno, carla) { ui.onAllNodesWithText("entregado", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        shot("16-grupo")
+        tap("Perfecto")
+        tap("Quién lo ha recibido")
+        wait("Bruno")
+        wait("leído")
+        tap("Cerrar")
+
+        tap("Miembros")
+        wait("administra")
+        ui.onAllNodesWithText("Gestionar")[0].performClick()
+        tap("Nombrar administrador")
+        until(bruno, carla) { bruno.groupInfo(g).admin }
+        tap("Cambiar el nombre")
+        ui.type("Nombre del grupo", "Montaña")
+        tap("Guardar")
+        until(bruno, carla) { carla.groupInfo(g).title == "Montaña" }
+        wait("Montaña")
+        shot("17-miembros")
+        ui.onAllNodesWithText("Gestionar")[1].performClick()
+        tap("Quitar del grupo")
+        wait("¿Quitar a «Carla»?")
+        tap("Quitar del grupo", inDialog = true)
+        until(bruno, carla) { carla.conversations().single { it.convId == g }.left }
+        ui.onNodeWithText("Salir del grupo").performScrollTo().performClick()
+        tap("Salir del grupo", inDialog = true)
+        until(bruno) { bruno.groupInfo(g).members.size == 1 }
+        tap("Volver")
+        wait("Ya no estás en este grupo")
+        shot("18-fuera")
+        others.forEach { it.close() }
+    }
+
+    /** Alguien añade a la app a un grupo. */
+    @Test
+    fun invitedToGroup() {
+        ui.createIdentity(relay.url)
+        val mine = app.session.core.value!!
+        val bruno = core("Bruno")
+        val conv = bruno.acceptInvite(runBlocking { mine.createInvite() })
+        until(bruno) { mine.conversations().isNotEmpty() }
+        mine.acceptContact(conv)
+        until(bruno) { bruno.conversations().single().usable }
+        val g = bruno.createGroup("Vecinos", listOf(mine.userId()))
+        bruno.sendText(g, "bienvenida")
+        until(bruno) { ui.onAllNodesWithText("Te han añadido a este grupo").fetchSemanticsNodes().isNotEmpty() }
+        tap("Vecinos")
+        wait("Bruno te añadió")
+        shot("19-anadido")
+        tap("Aceptar")
+        ui.waitUntil(WAIT) { ui.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty() }
+        tap("Miembros")
+        wait("administra")
+        ui.onNodeWithText("Gestionar").assertDoesNotExist()
+        ui.onNodeWithText("Añadir miembros").assertDoesNotExist()
+        bruno.close()
     }
 
     @Test

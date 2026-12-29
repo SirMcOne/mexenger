@@ -2,7 +2,7 @@
 
 Los términos DEBE y NO DEBE son normativos.
 
-**Estado:** `core-rs` implementa el chat 1-a-1 con hasta 5 dispositivos por usuario, los adjuntos (§7) y el archivo BYOS (§8). Pendiente: reserva en el relay (§3.3), grupos, reinicio de grupo (§4.3) y mostrar un aviso ante un evento desconocido (§1): hoy solo se guarda.
+**Estado:** `core-rs` implementa el chat 1-a-1 con hasta 5 dispositivos por usuario, los grupos, los adjuntos (§7) y el archivo BYOS (§8). Pendiente: la imagen de grupo y mostrar un aviso ante un evento desconocido (§1): hoy solo se guarda.
 
 ## 1. Convenciones
 
@@ -97,12 +97,17 @@ Recuperar la identidad desde la frase emite una lista con un solo dispositivo: l
 
 ### 3.3 Reserva de KeyPackages
 
-Para que un contacto te añada a un grupo estando offline, cada dispositivo publica una reserva de `bundle` cifrados con una `kp_key` aleatoria que solo conocen sus contactos.
+Para que un contacto te añada a un grupo estando offline, cada dispositivo publica una reserva de `bundle` cifrados con una `kp_key` aleatoria. Usa dos buzones:
+
+- El **almacén** guarda los elementos. Su dirección y `kp_key` se comunican con `kp.pool` a los contactos aceptados y a los miembros de los grupos aceptados, que así pueden reiniciarlos. Nunca a un usuario bloqueado.
+- La **puerta** recibe los Welcomes. Su dirección va en cada `bundle` y la ve todo el grupo, pero no permite gastar la reserva. Al entrar en un grupo se crea un buzón propio, que se anuncia con `address.update`.
+
+Cada elemento es `nonce (24 B) || XChaCha20-Poly1305(kp_key, aad=CBOR(["mx/kp/v1", mailbox_id]), bundle)`. Quien lo obtiene comprueba que es del usuario y del dispositivo que buscaba, y que este sigue en su `DeviceList`.
 
 - El relay entrega cada elemento una vez y no puede leer la identidad contenida.
 - Reponer cuando queden menos de 10; objetivo, 30. Validez máxima, 60 días.
-- Un elemento `last_resort` evita quedar inalcanzable. Se sustituye tras usarse y no aporta la misma protección que uno de un solo uso.
-- Al bloquear un contacto se crea una reserva nueva con otra `kp_key` y se comunica al resto.
+- Un elemento `last_resort` evita quedar inalcanzable. Se sustituye si la reserva se agotó y cada 30 días, y no aporta la misma protección que uno de un solo uso.
+- Al bloquear un contacto se crea una reserva nueva con otra `kp_key` y se comunica al resto. La anterior se retira a los 14 días.
 
 ## 4. Conversaciones MLS
 
@@ -118,17 +123,28 @@ Para que un contacto te añada a un grupo estando offline, cada dispositivo publ
 
 ### 4.2 Metadatos autenticados
 
-Una extensión de aplicación del GroupContext contiene `{conv_id, type, admins[], log}`, con `log = {relay_url, log_id, read_token}`. Al formar parte del estado MLS, todos validan con los mismos datos.
+Una extensión de aplicación del GroupContext contiene `{v, conv_id, type, admins[], log, title?, replaces?}`, con `log = {relay_url, log_id, read_token}`. `title` y `replaces` (§4.3) solo existen en `group`. Al formar parte del estado MLS, todos validan con los mismos datos.
 
 Un commit que cambia dispositivos lleva en sus datos autenticados `{v, list, added: [{device_id, user_id, address}]}`. Para que todos decidan lo mismo, cada grupo recuerda la última lista de cada usuario aceptada **en ese grupo**. El Welcome la entrega a quien entra. El commit se rechaza si la lista es anterior, si tiene la misma versión y otro contenido, si queda alguna hoja del autor fuera de ella, o si quita un dispositivo que sigue en ella. No se comprueba la vigencia de los KeyPackages al aplicar el log, porque dependería del reloj de cada miembro: la comprueba quien añade.
+
+Un commit que cambia miembros o metadatos lleva `{v, added: [{name, list, devices: [{device_id, user_id, address}]}]}`, con un elemento por usuario que entra o se sustituye. `name` es el que usa quien lo añade: los clientes DEBEN indicar que no es un contacto.
 
 Un commit solo es válido si:
 
 - Añade o elimina a otros usuarios, o cambia metadatos, y su autor es administrador; o
 - Añade o elimina dispositivos **del propio autor** de acuerdo con su `DeviceList`; o
+- Solo sustituye a un usuario que ya era miembro y cuyos dispositivos en el grupo ya no figuran en su nueva `DeviceList`: lo autoriza la firma de esa persona, así que cualquiera puede publicarlo; o
 - Solo renueva las claves del autor.
 
-En `direct`, ambos usuarios son administradores, pero no se admite un tercero. Se usan commits con propuestas incluidas; no se aceptan propuestas sueltas en v1. Un miembro que quiere salir envía el evento `conv.leave` y un administrador lo elimina.
+Además, el resultado DEBE tener al menos un administrador, todos ellos miembros, y como máximo 100 hojas. `conv_id`, `type`, `log` y `replaces` no cambian. Un commit no mezcla dispositivos del autor con cambios de otros. Quien prepara un commit aplica las mismas comprobaciones que quien lo recibe.
+
+En `direct`, ambos usuarios son administradores, pero no se admite un tercero. Se usan commits con propuestas incluidas; no se aceptan propuestas sueltas en v1. 
+
+**Salir.** El miembro deja de procesar mensajes al instante y envía `conv.leave`. Los demás dejan de enviarle y cualquier administrador publica su baja. Un administrador renuncia antes a serlo; si era el único, en el mismo commit nombra al miembro más antiguo.
+
+**Entrar.** Un Welcome de `group` solo se acepta si lo envía un contacto aceptado, y deja el grupo como solicitud: no se envían acuses ni se descarga nada hasta que el usuario acepta. Volver tras una expulsión exige aceptar de nuevo.
+
+**Usuario bloqueado.** En los grupos comunes se descarta lo que escribe, pero se aplican sus commits, su dirección y sus acuses.
 
 ### 4.3 Log de commits
 
@@ -152,9 +168,13 @@ Reglas:
 - El Welcome se envía después de esa confirmación.
 - Al menos cada 7 días de actividad, cada dispositivo renueva sus claves con un commit.
 
+**Carreras.** Cada cambio que pide el usuario se guarda como intención ("añadir a X"), no como commit. En cada pasada se calcula el commit que la cumple desde el estado vigente. Si otro se adelanta, se descarta el commit y se vuelve a calcular; la intención se da por cumplida cuando el estado ya la refleja o cuando el autor deja de ser administrador. Así, varios administradores pueden actuar a la vez sin bifurcar el grupo.
+
 **Límite conocido:** un miembro actual malicioso puede publicar una entrada inválida y bloquear el grupo. Todos la rechazan igual, así que no hay bifurcación, y un administrador ejecuta un reinicio.
 
-**Reinicio:** un administrador crea otro grupo MLS y log con el mismo `conv_id`, indica el grupo reemplazado y vuelve a añadir a los miembros. Los clientes verifican que el autor era administrador del anterior. También se usa si el relay desaparece o un miembro estuvo ausente más de 30 días. En este último caso basta con eliminarlo y añadirlo.
+**Reinicio:** un administrador crea otro grupo MLS y log con el mismo `conv_id`, indica el grupo reemplazado y vuelve a añadir a los miembros. Los clientes verifican que `replaces` es su último grupo y que el autor lo administraba. Si dos administradores lo reinician a la vez, todos se quedan con el de menor `mls_group_id`. También se usa si el relay desaparece.
+
+**Ausencia de más de 30 días o cuenta recuperada:** el dispositivo envía un `rejoin` (§5) con una sola invitación a los buzones de los miembros que conoce. Quien lo recibe comprueba la firma y que esa identidad es miembro, y lo sustituye en un commit. Si responden varios, el log elige uno y los demás dan su intención por cumplida.
 
 ### 4.4 Configuración MLS
 
@@ -174,10 +194,10 @@ kind     = "mls" | "welcome" | "link" | "rejoin" | "log-hint"
 ```
 
 - Tamaño total del `Envelope`: exactamente 1, 4, 16, 64 o 256 KiB.
-- `welcome` lleva el nombre de quien invita, el Welcome (con el árbol MLS incluido), los buzones de los miembros y una lista de dispositivos por usuario. Entre dispositivos propios incluye además el contacto y los nombres de los dispositivos; solo se acepta si MLS confirma que lo envía uno propio. Si no cabe, el contenido va en un blob cifrado.
+- `welcome` lleva el nombre de quien invita, el Welcome (con el árbol MLS incluido), los buzones de los miembros y una lista de dispositivos por usuario. Entre dispositivos propios incluye además el contacto o el estado del grupo, y los nombres de los dispositivos; en un grupo, también los nombres de los miembros; solo se acepta si MLS confirma que lo envía uno propio. Si no cabe, el contenido va en un blob cifrado.
 - HPKE no autentica al emisor. La autenticidad procede de MLS o, en `rejoin`, de la firma de `IK`.
 - `log-hint` está vacío e indica que se consulte el log. No está autenticado: solo provoca una lectura, como máximo una cada 10 segundos y conversación. Si llega antes, se aplaza en lugar de descartarse.
-- `rejoin` contiene una invitación (§3.2) firmada, con un buzón y un KeyPackage distintos para cada dispositivo del contacto. Vale 16 días. Se rechaza si su `IK` no es la del contacto de ese buzón, si su `DeviceList` no es posterior a la conocida o si ya se atendió. Se ignora si el contacto no está aceptado.
+- `rejoin` contiene una invitación (§3.2) firmada, con un buzón y un KeyPackage distintos para cada dispositivo del contacto. Vale 16 días. Se rechaza si su `IK` no es la del contacto de ese buzón, si su `DeviceList` no es posterior a la conocida o si ya se atendió. Se ignora si el contacto no está aceptado. En un grupo es una sola invitación para todos los miembros (§4.3).
 
 ## 6. Eventos
 
@@ -188,7 +208,7 @@ Event = {v, event_id, conv_id, author_user, author_device, device_seq, hlc, type
 ```
 
 - `event_id`: UUIDv7. El reenvío conserva el mismo ID.
-- `device_seq`: contador por dispositivo y conversación, desde 1 y sin huecos. Permite detectar pérdidas. Los eventos efímeros (`receipt`, `message.resend`, `seq.base`) usan 0 y no se guardan.
+- `device_seq`: contador por dispositivo y conversación, desde 1 y sin huecos. Permite detectar pérdidas. Los eventos efímeros (`receipt`, `message.resend`, `seq.base`, `kp.pool`) usan 0 y no se guardan.
 - `body`: bytes con el CBOR propio del tipo, o nulo si el autor ya eliminó el contenido.
 - Los `device_id` DEBEN ser únicos en el grupo: si no, un miembro podría ocupar la secuencia de otro.
 - El receptor DEBE comprobar que `author_user`, `author_device` y `conv_id` coinciden con la hoja MLS y el grupo que cifraron el mensaje.
@@ -209,11 +229,11 @@ Un HLC más de 5 minutos por delante del reloj local no hace avanzar el reloj pr
 | `reaction` | Último valor por `(mensaje, usuario)` |
 | `receipt` | `delivered` < `read`; el estado nunca retrocede |
 | `message.resend`, `media.request` | Petición; no se muestra |
-| `conv.meta` | Título e imagen; solo administradores; gana el mayor orden |
-| `conv.leave`, `device.list`, `address.update`, `kp.pool` | Control |
+| `conv.leave`, `address.update`, `kp.pool` | Control |
 | `seq.base` | `{from}`: el autor no reenviará a ese dispositivo nada anterior |
 | `self.contacts` | Solo en `self_sync`. Estado y verificación por separado; gana la marca de tiempo mayor |
 | `self.archive` | Solo en `self_sync`. Claves de archivo (unión) y lugar (gana la marca de tiempo mayor) |
+| `self.groups` | Solo en `self_sync`. Título y estado de cada grupo (solicitud, aceptado, abandonado, expulsado); gana la marca de tiempo mayor |
 | `self.device`, `self.kp` | Solo en `self_sync`: nombre del dispositivo y KeyPackages reservados |
 
 Un evento que llega antes que su objetivo se guarda y se aplica después. Al procesar un borrado se vacía el contenido del mensaje y sus ediciones, y se eliminan el adjunto local, su copia en el archivo propio y, si lo subió ese dispositivo, sus trozos en el relay. Es una petición a clientes honestos, no una garantía.
@@ -222,6 +242,7 @@ Un evento que llega antes que su objetivo se guarda y se aplica después. Al pro
 
 - Cada dispositivo acusa por lotes. Los acuses no se acusan. `read` es opcional y recíproco.
 - `delivered` solo se envía al contacto. `read` va también a los dispositivos propios, que así marcan el mensaje como leído. Un acuse que llega antes que su mensaje se guarda.
+- En grupos, los acuses van solo al autor del mensaje, y `media.request` también. El mensaje está entregado o leído cuando lo está para todos los destinatarios que siguen en el grupo; el detalle por persona se conserva.
 - Lo que envía un dispositivo no despierta a los demás del mismo usuario.
 - Al detectar un hueco en `device_seq`, el receptor espera 1 minuto y envía `message.resend`.
 - El autor vuelve a cifrar el evento original para ese dispositivo si era miembro cuando se creó. NO DEBE reenviar eventos anteriores a su incorporación: responde con `seq.base`, y el receptor deja de pedirlos.
@@ -256,6 +277,7 @@ mexenger/v1/{archive_id}/
 
 - eventos `message.*`, con su hora de recepción y si se entregaron o leyeron;
 - los contactos a los que se refieren esos eventos, con su `DeviceList` y sus buzones: cada segmento se entiende por sí solo;
+- los grupos que cambiaron o a los que se refieren: título, estado, miembros, nombres y buzones;
 - los demás segmentos vigentes de la carpeta y la `DeviceList` propia.
 
 **Adjuntos.** `etiqueta` es un hash de `RK_pub` y `event_id`, igual en todos los dispositivos propios: el primero que lo sube evita que lo repitan los demás. La clave está en el evento archivado. Tras recuperar, cada archivo se descarga cuando se pide.
@@ -273,7 +295,7 @@ mexenger/v1/{archive_id}/
 
 **Recuperación.** Con la frase se abren las claves y se leen todas las carpetas. Un segmento ausente o dañado no impide leer el resto, y se avisa. Una vez perdidos todos los dispositivos, no se puede detectar que falten los **últimos** segmentos: un archivo antiguo pero íntegro parece el más reciente.
 
-Tras leer, el dispositivo emite una `DeviceList` posterior a la archivada y envía `rejoin` (§5) a cada contacto aceptado. Mientras no haya respuesta, lo repite a los 2, 4 y 8 días y después cada 14, hasta 8 veces en total.
+Tras leer, el dispositivo emite una `DeviceList` posterior a la archivada y envía `rejoin` (§5) a cada contacto aceptado y a los miembros de cada grupo. Mientras no haya respuesta, lo repite a los 2, 4 y 8 días y después cada 14, hasta 8 veces en total.
 
 ## 9. Modelo de amenaza
 
@@ -309,4 +331,4 @@ Anonimato frente a un observador global, negación plausible, resistencia postcu
 
 - Vectores de prueba para derivaciones, sobre, log, segmento y código de seguridad.
 - Revisión independiente de §4.3, la parte menos convencional.
-- Medir el tamaño real de invitación y Welcome con 100 hojas.
+- Con 100 hojas, el Welcome completo cabe en el sobre de 256 KiB (lo comprueba una prueba). Falta medir la invitación.

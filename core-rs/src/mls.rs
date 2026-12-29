@@ -19,12 +19,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::codec::{decode, encode, labelled, random, Id16, Id32, Signed};
 use crate::envelope::{pad, unpad};
 use crate::error::{mls, CoreError, Result};
-use crate::identity::{DeviceCert, DeviceList, PeerAddress};
+use crate::identity::{check_name, DeviceCert, DeviceList, PeerAddress};
 
 pub const SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
 /// Rango privado de RFC 9420 §17.
 const META_EXT: u16 = 0xF0A1;
 const DAY: u64 = 86_400;
+/// Cada mensaje se deposita una vez por dispositivo.
+pub const MAX_LEAVES: usize = 100;
 
 #[derive(Default)]
 pub struct MlsCodec;
@@ -102,8 +104,39 @@ pub struct GroupMeta {
     pub conv_id: Id32,
     #[serde(rename = "type")]
     pub kind: String,
+    /// Ordenados y sin repetir.
     pub admins: Vec<Id32>,
     pub log: LogRef,
+    /// Solo en `group`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Grupo MLS al que sustituye tras un reinicio (02 §4.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<Id32>,
+}
+impl GroupMeta {
+    fn extensions(&self) -> Result<Extensions<GroupContext>> {
+        let meta = Extension::Unknown(META_EXT, UnknownExtension(encode(self)));
+        if self.kind != "group" {
+            return Extensions::single(meta).map_err(mls);
+        }
+        // Sin esto, los metadatos no podrían cambiarse después.
+        let required = RequiredCapabilitiesExtension::new(&[ExtensionType::Unknown(META_EXT)], &[], &[]);
+        Extensions::from_vec(vec![Extension::RequiredCapabilities(required), meta]).map_err(mls)
+    }
+    /// Reglas que no dependen de quién hizo el cambio.
+    pub fn check(&self, users: &BTreeSet<Id32>) -> Result<()> {
+        let title = match (&*self.kind, &self.title) {
+            ("group", Some(t)) => check_name(t).is_ok(),
+            ("group", None) => false,
+            (_, t) => t.is_none(),
+        };
+        let sorted = self.admins.windows(2).all(|w| w[0] < w[1]);
+        if !title || !sorted || self.admins.is_empty() || self.admins.iter().any(|a| !users.contains(a)) {
+            return Err(CoreError::Invalid("metadatos del grupo"));
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LogRef {
@@ -116,7 +149,7 @@ fn capabilities() -> Capabilities {
     Capabilities::new(
         None,
         Some(&[SUITE]),
-        Some(&[ExtensionType::Unknown(META_EXT)]),
+        Some(&[ExtensionType::Unknown(META_EXT), ExtensionType::LastResort]),
         None,
         Some(&[CredentialType::Basic]),
     )
@@ -138,10 +171,10 @@ fn lifetime(now_ms: i64, days: u64) -> Lifetime {
 }
 
 /// Devuelve el KeyPackage y la referencia con la que borrar su clave privada.
-pub fn key_package(p: &Provider, d: &Device, now_ms: i64, days: u64) -> Result<(Vec<u8>, Vec<u8>)> {
-    let b = KeyPackage::builder()
-        .key_package_lifetime(lifetime(now_ms, days))
-        .leaf_node_capabilities(capabilities())
+/// Con `last_resort`, admite varios Welcomes.
+pub fn key_package(p: &Provider, d: &Device, now_ms: i64, days: u64, last_resort: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+    let b = KeyPackage::builder().key_package_lifetime(lifetime(now_ms, days)).leaf_node_capabilities(capabilities());
+    let b = if last_resort { b.mark_as_last_resort() } else { b }
         .build(SUITE, p, &d.keys, d.credential())
         .map_err(mls)?;
     let kp = b.key_package();
@@ -189,13 +222,13 @@ pub fn check_leaf(cred: &Credential, sig_key: &[u8]) -> Result<DeviceCert> {
 
 pub struct Created {
     pub group: MlsGroup,
-    pub welcome: Vec<u8>,
+    /// Nulo si no entra nadie más.
+    pub welcome: Option<Vec<u8>>,
 }
 
 /// Crea el grupo y añade a `peers`. El primer commit no pasa por el log porque
 /// nadie más puede competir con él; el log empieza en el epoch resultante.
 pub fn create_group(p: &Provider, d: &Device, meta: &GroupMeta, peers: Vec<KeyPackage>, now_ms: i64) -> Result<Created> {
-    let ext = Extensions::single(Extension::Unknown(META_EXT, UnknownExtension(encode(meta)))).map_err(mls)?;
     let cfg = MlsGroupCreateConfig::builder()
         .ciphersuite(SUITE)
         .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
@@ -204,7 +237,7 @@ pub fn create_group(p: &Provider, d: &Device, meta: &GroupMeta, peers: Vec<KeyPa
         .sender_ratchet_configuration(SenderRatchetConfiguration::new(64, 2000))
         .capabilities(capabilities())
         .lifetime(lifetime(now_ms, 60))
-        .with_group_context_extensions(ext)
+        .with_group_context_extensions(meta.extensions()?)
         .build();
     let id = GroupId::from_slice(&random::<32>());
     let mut group = MlsGroup::new_with_group_id(p, &d.keys, &cfg, id, d.credential()).map_err(mls)?;
@@ -218,12 +251,13 @@ pub fn create_group(p: &Provider, d: &Device, meta: &GroupMeta, peers: Vec<KeyPa
         .map_err(mls)?
         .stage_commit(p)
         .map_err(mls)?;
-    let welcome = bundle.to_welcome_msg().ok_or(CoreError::Invalid("welcome"))?.to_bytes().map_err(mls)?;
+    let welcome = bundle.to_welcome_msg().map(|w| w.to_bytes()).transpose().map_err(mls)?;
     group.merge_pending_commit(p).map_err(mls)?;
     Ok(Created { group, welcome })
 }
 
-/// Devuelve también quién nos añadió, autenticado por MLS.
+/// Devuelve también quién nos añadió, autenticado por MLS. Sustituye el
+/// estado anterior si ya estuvimos en ese grupo.
 pub fn join(p: &Provider, welcome: &[u8]) -> Result<(MlsGroup, DeviceCert)> {
     let bad = || CoreError::Invalid("welcome");
     let msg = MlsMessageIn::tls_deserialize_exact(welcome).map_err(|_| bad())?;
@@ -234,10 +268,18 @@ pub fn join(p: &Provider, welcome: &[u8]) -> Result<(MlsGroup, DeviceCert)> {
         _ => bad(),
     };
     let staged = StagedWelcome::build_from_welcome(p, &join_config(), w)
-        .map_err(fail)?
+        .map_err(fail)?;
+    // Repetir un Welcome antiguo no debe devolvernos a un estado anterior.
+    let id = staged.processed_welcome().unverified_group_info().group_context().group_id().clone();
+    let old = MlsGroup::load(p.storage(), &id).map_err(mls)?.map(|g| g.epoch());
+    let staged = staged
         .skip_lifetime_validation()
+        .replace_old_group()
         .build()
         .map_err(fail)?;
+    if old.is_some_and(|e| e >= staged.group_context().epoch()) {
+        return Err(bad());
+    }
     let sender = staged.welcome_sender().map_err(|_| bad())?;
     let sender = check_leaf(sender.credential(), sender.signature_key().as_slice())?;
     Ok((staged.into_group(p).map_err(mls)?, sender))
@@ -252,7 +294,10 @@ pub fn group_id(g: &MlsGroup) -> Result<Id32> {
 }
 
 pub fn meta(g: &MlsGroup) -> Result<GroupMeta> {
-    let e = g.extensions().unknown(META_EXT).ok_or(CoreError::Invalid("metadatos del grupo"))?;
+    parse_meta(g.extensions())
+}
+fn parse_meta(e: &Extensions<GroupContext>) -> Result<GroupMeta> {
+    let e = e.unknown(META_EXT).ok_or(CoreError::Invalid("metadatos del grupo"))?;
     let m: GroupMeta = decode(&e.0)?;
     if m.v != 1 {
         return Err(CoreError::Invalid("metadatos del grupo"));
@@ -262,6 +307,21 @@ pub fn meta(g: &MlsGroup) -> Result<GroupMeta> {
 
 pub fn members(g: &MlsGroup) -> Result<Vec<DeviceCert>> {
     g.members().map(|m| check_leaf(&m.credential, &m.signature_key)).collect()
+}
+
+/// Estado visible del grupo en un epoch.
+#[derive(Clone)]
+pub struct Snapshot {
+    pub meta: GroupMeta,
+    pub devices: BTreeMap<Id16, DeviceCert>,
+}
+impl Snapshot {
+    pub fn of(g: &MlsGroup) -> Result<Self> {
+        Ok(Self { meta: meta(g)?, devices: members(g)?.into_iter().map(|c| (c.device_id, c)).collect() })
+    }
+    pub fn users(&self) -> BTreeSet<Id32> {
+        self.devices.values().map(|c| c.user_id).collect()
+    }
 }
 
 pub fn encrypt(p: &Provider, d: &Device, g: &mut MlsGroup, body: &[u8]) -> Result<Vec<u8>> {
@@ -350,32 +410,52 @@ pub struct DeviceChange {
     pub added: Vec<PeerAddress>,
 }
 
+/// Datos autenticados de un commit que cambia miembros o metadatos. Lo demás
+/// se deduce del propio commit.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemberChange {
+    pub v: u8,
+    pub added: Vec<NewMember>,
+}
+/// Un usuario que entra, o que vuelve con otros dispositivos.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NewMember {
+    /// Nombre con el que lo conoce quien lo añade.
+    pub name: String,
+    pub list: Signed,
+    pub devices: Vec<PeerAddress>,
+}
+
+/// Contenido de un commit propio. Vacío, solo renueva las claves.
+#[derive(Default)]
+pub struct Plan<'a> {
+    pub aad: Vec<u8>,
+    pub adds: Vec<KeyPackage>,
+    pub remove: &'a [Id16],
+    pub meta: Option<&'a GroupMeta>,
+}
+
 fn log_aad(log_id: &Id32, epoch: u64) -> Vec<u8> {
     encode(&(log_id, epoch))
 }
 
-/// Prepara un commit que renueva las claves propias y, con `change`, añade y
-/// quita dispositivos propios. Queda pendiente: aplicarlo exige que el relay
-/// lo acepte.
-pub fn prepare_commit(
-    p: &Provider, d: &Device, g: &mut MlsGroup, log_id: &Id32, change: Option<&DeviceChange>, adds: Vec<KeyPackage>,
-    remove: &[Id16],
-) -> Result<Prepared> {
+/// Prepara un commit que renueva las claves propias y hace lo que diga
+/// `plan`. Queda pendiente: aplicarlo exige que el relay lo acepte.
+pub fn prepare_commit(p: &Provider, d: &Device, g: &mut MlsGroup, log_id: &Id32, plan: Plan) -> Result<Prepared> {
     let epoch = g.epoch().as_u64();
     let key = exported(p, g, LOG_ENC)?;
     let write_key = write_key(p, g)?;
     let mut gone = Vec::new();
     for m in g.members() {
-        if remove.contains(&check_leaf(&m.credential, &m.signature_key)?.device_id) {
+        if plan.remove.contains(&check_leaf(&m.credential, &m.signature_key)?.device_id) {
             gone.push(m.index);
         }
     }
-    let bundle = g
-        .commit_builder()
-        .with_aad(change.map(encode).unwrap_or_default())
-        .force_self_update(true)
-        .propose_adds(adds)
-        .propose_removals(gone)
+    let mut b = g.commit_builder().with_aad(plan.aad).force_self_update(true).propose_adds(plan.adds).propose_removals(gone);
+    if let Some(m) = plan.meta {
+        b = b.propose_group_context_extensions(m.extensions()?).map_err(mls)?;
+    }
+    let bundle = b
         .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::Skip) // Ya se comprobó al elegirlos.
         .load_psks(p.storage())
         .map_err(mls)?
@@ -407,11 +487,84 @@ pub fn discard_own(p: &Provider, g: &mut MlsGroup) -> Result<()> {
     g.clear_pending_commit(p.storage()).map_err(mls)
 }
 
-/// Cambio de dispositivos de `author` ya aplicado al grupo.
-pub struct Applied {
+/// Entrada ya aplicada al grupo.
+pub enum Applied {
+    Keys,
+    Devices(OwnDevices),
+    Members { author: Id32, change: MemberChange },
+}
+/// `author` cambió sus propios dispositivos.
+pub struct OwnDevices {
     pub author: Id32,
     pub change: DeviceChange,
     pub removed: Vec<Id16>,
+}
+
+/// Una lista más antigua, o distinta con la misma versión, no se admite.
+fn check_newer(lists: &BTreeMap<Id32, Signed>, user: &Id32, ik: &Id32, s: &Signed, list: &DeviceList) -> Result<()> {
+    if let Some(old) = lists.get(user) {
+        let v = DeviceList::verify(old, ik)?.version;
+        if list.version < v || list.version == v && old.body != s.body {
+            return Err(CoreError::Invalid("lista de dispositivos"));
+        }
+    }
+    Ok(())
+}
+
+/// Decide si `author` puede pasar el grupo de `was` a `now`. Quien prepara un
+/// commit lo comprueba igual que quien lo recibe.
+pub fn check_members_change(
+    was: &Snapshot, now: &Snapshot, author: &Id32, ch: &MemberChange, lists: &BTreeMap<Id32, Signed>,
+) -> Result<()> {
+    let bad = || CoreError::Invalid("cambio de miembros");
+    let of = |s: &Snapshot, u: &Id32| -> BTreeSet<Id16> {
+        s.devices.values().filter(|c| c.user_id == *u).map(|c| c.device_id).collect()
+    };
+    let (before, after) = (was.users(), now.users());
+    if ch.v != 1 || was.meta.kind != "group" || now.devices.len() > MAX_LEAVES {
+        return Err(bad());
+    }
+    now.meta.check(&after)?;
+    let fixed = |m: &GroupMeta| encode(&(m.v, &m.conv_id, &m.kind, &m.log, &m.replaces));
+    if fixed(&was.meta) != fixed(&now.meta) || of(was, author) != of(now, author) {
+        return Err(bad());
+    }
+
+    let mut only_replaces = encode(&was.meta) == encode(&now.meta) && before == after && !ch.added.is_empty();
+    let mut told = BTreeSet::new();
+    for m in &ch.added {
+        let list: DeviceList = m.list.peek()?;
+        let user = list.user_id;
+        let devices = of(now, &user);
+        let ik = now.devices.values().find(|c| c.user_id == user).ok_or_else(bad)?.ik_pub;
+        let list = DeviceList::verify(&m.list, &ik)?;
+        check_newer(lists, &user, &ik, &m.list, &list)?;
+        check_name(&m.name)?;
+        let addresses: BTreeSet<_> = m.devices.iter().filter(|a| a.user_id == user).map(|a| a.device_id).collect();
+        if !told.insert(user)
+            || user == *author
+            || addresses != devices
+            || m.devices.len() != devices.len()
+            || devices.iter().any(|d| !list.devices.contains(d))
+        {
+            return Err(bad());
+        }
+        // Perdió todos los dispositivos que tenía en el grupo.
+        only_replaces &= before.contains(&user) && of(was, &user).iter().all(|d| !list.devices.contains(d));
+    }
+    // Los demás siguen con los mismos dispositivos o se van del todo.
+    for u in before.union(&after).filter(|u| !told.contains(u)) {
+        let d = of(now, u);
+        if !d.is_empty() && d != of(was, u) {
+            return Err(bad());
+        }
+    }
+    // Volver a incluir a quien recuperó su identidad no exige ser administrador:
+    // lo autoriza su propia lista firmada.
+    if !only_replaces && !was.meta.admins.contains(author) {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 /// Aplica una entrada ajena. Todos los miembros deben decidir lo mismo, así
@@ -419,7 +572,7 @@ pub struct Applied {
 /// últimas listas de dispositivos aceptadas en este mismo grupo.
 pub fn apply_entry(
     p: &Provider, g: &mut MlsGroup, log_id: &Id32, data: &[u8], next_pk: &[u8], lists: &BTreeMap<Id32, Signed>,
-) -> Result<Option<Applied>> {
+) -> Result<Applied> {
     let bad = || CoreError::Invalid("entrada del log");
     if data.len() < LOG_OVERHEAD || data[0] != 1 {
         return Err(bad());
@@ -448,64 +601,92 @@ pub fn apply_entry(
     // El autor renueva sus claves sin cambiar de identidad.
     let leaf = c.update_path_leaf_node().filter(|l| *l.credential() == credential).ok_or_else(bad)?;
     let author = check_leaf(leaf.credential(), leaf.signature_key().as_slice())?;
-    if c.group_context().extensions() != g.extensions() {
-        return Err(bad());
+    let was = Snapshot::of(g)?;
+    let new_meta = parse_meta(c.group_context().extensions())?;
+    if new_meta.extensions()? != *c.group_context().extensions() {
+        return Err(bad()); // Nada más que nuestros metadatos.
     }
 
     let mut devices = BTreeSet::new(); // Hojas del autor tras el cambio.
-    let mut others = BTreeSet::new();
+    let mut others = was.devices.clone();
+    others.retain(|_, c| c.user_id != author.user_id);
     let mut leaves = BTreeMap::new();
     for m in g.members() {
         let cert = check_leaf(&m.credential, &m.signature_key)?;
         if cert.user_id == author.user_id {
             devices.insert(cert.device_id);
-        } else {
-            others.insert(cert.device_id);
         }
         leaves.insert(m.index, cert);
     }
+    let mut foreign = encode(&new_meta) != encode(&was.meta);
+    let mut entering = Vec::new();
     let (mut added, mut removed) = (Vec::new(), Vec::new());
-    for q in c.queued_proposals() {
+    // Primero las bajas: un dispositivo puede salir y volver en un mismo commit.
+    let (gone, rest): (Vec<_>, Vec<_>) = c.queued_proposals().partition(|q| matches!(q.proposal(), Proposal::Remove(_)));
+    for q in gone.into_iter().chain(rest) {
         if *q.sender() != sender {
             return Err(bad());
         }
         match q.proposal() {
             Proposal::Remove(r) => {
-                let cert = leaves.get(&r.removed()).filter(|c| c.user_id == author.user_id).ok_or_else(bad)?;
-                devices.remove(&cert.device_id);
-                removed.push(cert.device_id);
+                let cert = leaves.get(&r.removed()).ok_or_else(bad)?;
+                if cert.user_id == author.user_id {
+                    devices.remove(&cert.device_id);
+                    removed.push(cert.device_id);
+                } else {
+                    others.remove(&cert.device_id);
+                    foreign = true;
+                }
             }
             Proposal::Add(a) => {
                 let l = a.key_package().leaf_node();
                 let cert = check_leaf(l.credential(), l.signature_key().as_slice())?;
-                if cert.user_id != author.user_id || a.key_package().ciphersuite() != SUITE {
+                if a.key_package().ciphersuite() != SUITE {
                     return Err(bad());
                 }
-                added.push(cert.device_id);
+                if cert.user_id == author.user_id {
+                    added.push(cert.device_id);
+                } else {
+                    entering.push(cert);
+                    foreign = true;
+                }
             }
+            Proposal::GroupContextExtensions(_) => {}
             _ => return Err(bad()),
         }
     }
-    for d in &added {
-        // Un identificador repetido permitiría ocupar la secuencia de otro.
-        if others.contains(d) || !devices.insert(*d) {
+    // Un identificador repetido permitiría ocupar la secuencia de otro.
+    for c in entering {
+        if devices.contains(&c.device_id) || others.insert(c.device_id, c).is_some() {
             return Err(bad());
         }
     }
-    let change = if added.is_empty() && removed.is_empty() {
+    for d in &added {
+        if others.contains_key(d) || !devices.insert(*d) {
+            return Err(bad());
+        }
+    }
+    if devices.len() + others.len() > MAX_LEAVES {
+        return Err(bad());
+    }
+    let applied = if foreign {
+        if !added.is_empty() || !removed.is_empty() {
+            return Err(bad()); // Los dispositivos propios, en otro commit.
+        }
+        let change: MemberChange = decode(&aad)?;
+        let mut now = Snapshot { meta: new_meta, devices: others };
+        now.devices.extend(was.devices.iter().filter(|(d, _)| devices.contains(d)).map(|(d, c)| (*d, c.clone())));
+        check_members_change(&was, &now, &author.user_id, &change, lists)?;
+        Applied::Members { author: author.user_id, change }
+    } else if added.is_empty() && removed.is_empty() {
         if !aad.is_empty() {
             return Err(bad());
         }
-        None
+        Applied::Keys
     } else {
         let ch: DeviceChange = decode(&aad)?;
         let list = DeviceList::verify(&ch.list, &author.ik_pub)?;
-        if let Some(old) = lists.get(&author.user_id) {
-            let v = DeviceList::verify(old, &author.ik_pub)?.version;
-            if list.version < v || list.version == v && old.body != ch.list.body {
-                return Err(bad());
-            }
-        }
+        check_newer(lists, &author.user_id, &author.ik_pub, &ch.list, &list)?;
         let mut told: Vec<_> = ch.added.iter().map(|a| a.device_id).collect();
         told.sort();
         added.sort();
@@ -517,7 +698,7 @@ pub fn apply_entry(
         {
             return Err(bad());
         }
-        Some(Applied { author: author.user_id, change: ch, removed })
+        Applied::Devices(OwnDevices { author: author.user_id, change: ch, removed })
     };
     // Quien es eliminado no puede derivar la clave siguiente.
     if !c.self_removed() {
@@ -527,7 +708,7 @@ pub fn apply_entry(
         }
     }
     g.merge_staged_commit(p, *c).map_err(mls)?;
-    Ok(change)
+    Ok(applied)
 }
 
 #[cfg(test)]
@@ -559,13 +740,13 @@ mod tests {
         let (a, b) = (peer(), peer());
         let (pa, pb) = (Provider::new(&a.c), Provider::new(&b.c));
         let log = LogRef { relay_url: "https://r".into(), log_id: Id32([5; 32]), read_token: Id32([6; 32]) };
-        let meta = GroupMeta { v: 1, conv_id: Id32([1; 32]), kind: "direct".into(), admins: vec![], log };
-        let (kp, _) = key_package(&pb, &b.d, NOW, 7).unwrap();
+        let meta = GroupMeta { v: 1, conv_id: Id32([1; 32]), kind: "direct".into(), admins: vec![], log, title: None, replaces: None };
+        let (kp, _) = key_package(&pb, &b.d, NOW, 7, false).unwrap();
         let (kp, _) = parse_key_package(&pa, &kp, NOW).unwrap();
         let made = create_group(&pa, &a.d, &meta, vec![kp], NOW).unwrap();
-        let (g, from) = join(&pb, &made.welcome).unwrap();
+        let (g, from) = join(&pb, made.welcome.as_ref().unwrap()).unwrap();
         assert_eq!(&from.dk_pub.0[..], a.d.keys.public());
-        assert!(join(&pb, &made.welcome).is_err(), "el KeyPackage es de un solo uso");
+        assert!(join(&pb, made.welcome.as_ref().unwrap()).is_err(), "el KeyPackage es de un solo uso");
         let id = group_id(&g).unwrap();
         drop((pa, pb));
         (a, b, id, Id32([5; 32]))
@@ -575,7 +756,7 @@ mod tests {
     fn expired_key_package() {
         let a = peer();
         let p = Provider::new(&a.c);
-        let (kp, _) = key_package(&p, &a.d, NOW, 7).unwrap();
+        let (kp, _) = key_package(&p, &a.d, NOW, 7, false).unwrap();
         assert!(parse_key_package(&p, &kp, NOW + 30 * 86_400_000).is_err());
     }
 
@@ -583,7 +764,7 @@ mod tests {
     fn log_entries_are_validated() {
         let (a, b, id, log) = pair();
         let (pa, pb) = (Provider::new(&a.c), Provider::new(&b.c));
-        let c = prepare_commit(&pa, &a.d, &mut load(&pa, &id).unwrap(), &log, None, vec![], &[]).unwrap();
+        let c = prepare_commit(&pa, &a.d, &mut load(&pa, &id).unwrap(), &log, Plan::default()).unwrap();
         // El receptor obtiene la misma clave de escritura vigente.
         assert_eq!(write_key(&pb, &load(&pb, &id).unwrap()).unwrap(), c.write_key);
 
@@ -617,7 +798,7 @@ mod tests {
         let (a, b, id, log) = pair();
         let z = peer();
         let (pa, pb) = (Provider::new(&a.c), Provider::new(&b.c));
-        let (kp, _) = key_package(&Provider::new(&z.c), &z.d, NOW, 7).unwrap();
+        let (kp, _) = key_package(&Provider::new(&z.c), &z.d, NOW, 7, false).unwrap();
         let (kp, _) = parse_key_package(&pa, &kp, NOW).unwrap();
         let mut g = load(&pa, &id).unwrap();
         let key = exported(&pa, &g, LOG_ENC).unwrap();
@@ -639,7 +820,7 @@ mod tests {
             .unwrap();
         let data = [&[1u8][..], &[0; 24], &ct].concat();
         let r = apply_entry(&pb, &mut load(&pb, &id).unwrap(), &log, &data, &next, &BTreeMap::new());
-        assert!(matches!(r, Err(CoreError::Invalid("entrada del log"))));
+        assert!(matches!(r, Err(CoreError::Invalid(_))));
     }
 
     /// Un miembro solo cambia sus propios dispositivos y según su lista.
@@ -667,23 +848,23 @@ mod tests {
             let kps = add
                 .iter()
                 .map(|p| {
-                    let kp = key_package(&Provider::new(&p.c), &p.d, NOW - 200 * 86_400_000, 7).unwrap().0;
+                    let kp = key_package(&Provider::new(&p.c), &p.d, NOW - 200 * 86_400_000, 7, false).unwrap().0;
                     parse_key_package(&pa, &kp, NOW - 200 * 86_400_000).unwrap().0
                 })
                 .collect();
             let ch = DeviceChange { v: 1, list: l.clone(), added: told };
-            let c = prepare_commit(&pa, &a.d, &mut load(&pa, &id).unwrap(), &log, Some(&ch), kps, remove).unwrap();
+            let c = prepare_commit(&pa, &a.d, &mut load(&pa, &id).unwrap(), &log, Plan { aad: encode(&ch), adds: kps, remove, meta: None }).unwrap();
             let r = apply_entry(&pb, &mut load(&pb, &id).unwrap(), &log, &c.data, &c.next_write_pk.0, &known);
             for c in [&a.c, &b.c] {
                 c.execute_batch("ROLLBACK TO s; RELEASE s").unwrap();
             }
-            r.map(|x| x.unwrap())
+            r.map(|x| if let Applied::Devices(d) = x { d } else { panic!() })
         };
         let both = [a.id, a2.id];
         let ok = attempt(&list(&a.ik, 6, &both), vec![addr(&a2)], &[&a2], &[]).unwrap();
         assert_eq!((ok.author, ok.change.added.len(), ok.removed.len()), (user(&a), 1, 0));
 
-        let bad = |what: &str, r: Result<Applied>| assert!(matches!(r, Err(CoreError::Invalid(_))), "{what}");
+        let bad = |what: &str, r: Result<OwnDevices>| assert!(matches!(r, Err(CoreError::Invalid(_))), "{what}");
         bad("lista de otra identidad", attempt(&list(&z.ik, 6, &both), vec![addr(&a2)], &[&a2], &[]));
         bad("dispositivo fuera de la lista", attempt(&list(&a.ik, 6, &[a.id]), vec![addr(&a2)], &[&a2], &[]));
         bad("lista antigua", attempt(&list(&a.ik, 4, &both), vec![addr(&a2)], &[&a2], &[]));
@@ -694,13 +875,153 @@ mod tests {
         bad("expulsar al contacto", attempt(&list(&a.ik, 6, &[a.id]), vec![], &[], &[b.id]));
 
         // Con el segundo dentro, quitarlo exige una lista que lo excluya.
-        let kp = key_package(&Provider::new(&a2.c), &a2.d, NOW, 7).unwrap().0;
+        let kp = key_package(&Provider::new(&a2.c), &a2.d, NOW, 7, false).unwrap().0;
         let kp = parse_key_package(&pa, &kp, NOW).unwrap().0;
         let ch = DeviceChange { v: 1, list: list(&a.ik, 6, &both), added: vec![addr(&a2)] };
-        let c = prepare_commit(&pa, &a.d, &mut load(&pa, &id).unwrap(), &log, Some(&ch), vec![kp], &[]).unwrap();
+        let c = prepare_commit(&pa, &a.d, &mut load(&pa, &id).unwrap(), &log, Plan { aad: encode(&ch), adds: vec![kp], remove: &[], meta: None }).unwrap();
         apply_entry(&pb, &mut load(&pb, &id).unwrap(), &log, &c.data, &c.next_write_pk.0, &known).unwrap();
         merge_own(&pa, &mut load(&pa, &id).unwrap()).unwrap();
         bad("quitar uno autorizado", attempt(&list(&a.ik, 7, &both), vec![], &[], &[a2.id]));
         assert_eq!(attempt(&list(&a.ik, 7, &[a.id]), vec![], &[], &[a2.id]).unwrap().removed, [a2.id]);
+    }
+
+    // ---- Grupos ----
+
+    fn user(p: &Peer) -> Id32 {
+        DeviceCert::verify(&decode(&p.d.cert).unwrap()).unwrap().user_id
+    }
+    fn entry(p: &Peer, version: u64, devices: &[&Peer]) -> NewMember {
+        let ids = |v: &[&Peer]| v.iter().map(|d| d.id).collect::<Vec<_>>();
+        NewMember {
+            name: "N".into(),
+            list: DeviceList::issue(&p.ik, version, ids(devices), None),
+            devices: devices
+                .iter()
+                .map(|d| PeerAddress {
+                    device_id: d.id,
+                    user_id: user(d),
+                    address: crate::identity::MailboxAddress {
+                        relay_url: "https://r".into(), mailbox_id: Id32([1; 32]), send_token: Id32([2; 32]), ek_pub: Id32([3; 32]),
+                    },
+                })
+                .collect(),
+        }
+    }
+    fn kp(p: &Peer, by: &Provider, last: bool) -> KeyPackage {
+        let b = key_package(&Provider::new(&p.c), &p.d, NOW, 60, last).unwrap().0;
+        parse_key_package(by, &b, NOW).unwrap().0
+    }
+    fn group_meta(admins: &[&Peer]) -> GroupMeta {
+        let mut admins: Vec<_> = admins.iter().map(|a| user(a)).collect();
+        admins.sort();
+        let log = LogRef { relay_url: "https://r".into(), log_id: Id32([5; 32]), read_token: Id32([6; 32]) };
+        GroupMeta { v: 1, conv_id: Id32([1; 32]), kind: "group".into(), admins, log, title: Some("G".into()), replaces: None }
+    }
+
+    /// Lo que decide quien prepara un cambio y lo que decide quien lo recibe
+    /// coincide, y solo un administrador cambia el grupo.
+    #[test]
+    fn only_admins_change_the_group() {
+        let (a, b, c, z) = (peer(), peer(), peer(), peer());
+        let log = Id32([5; 32]);
+        let pa = Provider::new(&a.c);
+        let meta = group_meta(&[&a]);
+        let made = create_group(&pa, &a.d, &meta, vec![kp(&b, &pa, false), kp(&c, &pa, false)], NOW).unwrap();
+        let id = group_id(&made.group).unwrap();
+        for p in [&b, &c] {
+            join(&Provider::new(&p.c), made.welcome.as_ref().unwrap()).unwrap();
+        }
+        let known: BTreeMap<_, _> = [&a, &b, &c].map(|p| (user(p), entry(p, 5, &[p]).list)).into();
+
+        // Cada intento parte del mismo estado. `c` es quien lo recibe.
+        let attempt = |by: &Peer, added: Vec<NewMember>, add: &[&Peer], remove: &[&Peer], meta: Option<&GroupMeta>| {
+            for x in [&a.c, &b.c, &c.c] {
+                x.execute_batch("SAVEPOINT s").unwrap();
+            }
+            let (p, pc) = (Provider::new(&by.c), Provider::new(&c.c));
+            let mut g = load(&p, &id).unwrap();
+            let was = Snapshot::of(&g).unwrap();
+            let ch = MemberChange { v: 1, added };
+            let gone: Vec<_> = remove.iter().map(|r| r.id).collect();
+            let mut now = was.clone();
+            now.devices.retain(|d, _| !gone.contains(d));
+            now.devices.extend(add.iter().map(|d| (d.id, DeviceCert::verify(&decode(&d.d.cert).unwrap()).unwrap())));
+            now.meta = meta.cloned().unwrap_or(now.meta);
+            let mine = check_members_change(&was, &now, &user(by), &ch, &known).is_ok();
+            let plan = Plan { aad: encode(&ch), adds: add.iter().map(|d| kp(d, &p, false)).collect(), remove: &gone, meta };
+            let x = prepare_commit(&p, &by.d, &mut g, &log, plan).unwrap();
+            let r = apply_entry(&pc, &mut load(&pc, &id).unwrap(), &log, &x.data, &x.next_write_pk.0, &known).is_ok();
+            for x in [&a.c, &b.c, &c.c] {
+                x.execute_batch("ROLLBACK TO s; RELEASE s").unwrap();
+            }
+            assert_eq!(mine, r, "preparar y recibir deciden igual");
+            r
+        };
+        let renamed = GroupMeta { title: Some("H".into()), ..meta.clone() };
+        assert!(attempt(&a, vec![entry(&z, 1, &[&z])], &[&z], &[], None));
+        assert!(attempt(&a, vec![], &[], &[&b], None));
+        assert!(attempt(&a, vec![entry(&z, 1, &[&z])], &[&z], &[&b], Some(&renamed)));
+        assert!(attempt(&a, vec![], &[], &[&c], None), "también lo entiende el expulsado");
+        // Quien no administra no puede nada de eso.
+        assert!(!attempt(&b, vec![entry(&z, 1, &[&z])], &[&z], &[], None));
+        assert!(!attempt(&b, vec![], &[], &[&a], None));
+        assert!(!attempt(&b, vec![], &[], &[], Some(&renamed)));
+        assert!(!attempt(&b, vec![], &[], &[], Some(&group_meta(&[&a, &b]))));
+        // Ni un administrador puede dejar el grupo en un estado inválido.
+        assert!(!attempt(&a, vec![], &[], &[], Some(&group_meta(&[&z]))), "administrador ausente");
+        assert!(!attempt(&a, vec![], &[], &[], Some(&group_meta(&[]))));
+        assert!(!attempt(&a, vec![], &[], &[], Some(&GroupMeta { conv_id: Id32([9; 32]), ..meta.clone() })));
+        assert!(!attempt(&a, vec![], &[], &[], Some(&GroupMeta { title: Some("a\nb".into()), ..meta.clone() })));
+        assert!(!attempt(&a, vec![], &[&z], &[], None), "sin declararlo");
+        assert!(!attempt(&a, vec![entry(&z, 1, &[&z, &c])], &[&z], &[], None), "declara de más");
+        let mut fake = entry(&z, 1, &[&z]);
+        fake.list = entry(&c, 1, &[&z]).list;
+        assert!(!attempt(&a, vec![fake], &[&z], &[], None), "lista de otro");
+
+        // Cambio de equipo: sale el dispositivo perdido y entra el nuevo.
+        let c2 = device(c.ik.clone());
+        let (new, old) = (entry(&c, 6, &[&c2]), entry(&c, 4, &[&c2]));
+        for by in [&a, &b] {
+            assert!(attempt(by, vec![new.clone()], &[&c2], &[&c], None));
+            assert!(!attempt(by, vec![old.clone()], &[&c2], &[&c], None), "lista antigua");
+        }
+        // Sin autorización del afectado, solo un administrador.
+        let both = entry(&c, 6, &[&c, &c2]);
+        let one = NewMember { devices: entry(&c, 6, &[&c2]).devices, ..both };
+        assert!(attempt(&a, vec![one.clone()], &[&c2], &[&c], None));
+        assert!(!attempt(&b, vec![one], &[&c2], &[&c], None));
+    }
+
+    #[test]
+    fn last_resort_admits_several_welcomes() {
+        let (a, b) = (peer(), peer());
+        let (pa, pb) = (Provider::new(&a.c), Provider::new(&b.c));
+        let k = kp(&b, &pa, true);
+        let mut ids = BTreeSet::new();
+        for _ in 0..2 {
+            let made = create_group(&pa, &a.d, &group_meta(&[&a]), vec![k.clone()], NOW).unwrap();
+            let w = made.welcome.unwrap();
+            ids.insert(group_id(&join(&pb, &w).unwrap().0).unwrap());
+            assert!(join(&pb, &w).is_err(), "repetirlo no devuelve a un estado anterior");
+        }
+        assert_eq!(ids.len(), 2);
+    }
+
+    /// El mayor grupo cabe en el sobre y en el log.
+    #[test]
+    fn largest_group_fits() {
+        let a = peer();
+        let pa = Provider::new(&a.c);
+        let peers: Vec<_> = (1..MAX_LEAVES).map(|_| peer()).collect();
+        let made = create_group(&pa, &a.d, &group_meta(&[&a]), peers.iter().map(|p| kp(p, &pa, false)).collect(), NOW).unwrap();
+        let w = made.welcome.unwrap().len();
+        // Además viajan, por miembro, su lista, su dirección y su nombre.
+        let one = encode(&(entry(&peers[0], 5, &[&peers[0]]), "x".repeat(64), user(&a))).len();
+        assert!(w + one * MAX_LEAVES < 250 << 10, "{w} + {one} por miembro");
+        let id = group_id(&made.group).unwrap();
+        let mut g = load(&pa, &id).unwrap();
+        let gone: Vec<_> = peers[..98].iter().map(|p| p.id).collect();
+        let c = prepare_commit(&pa, &a.d, &mut g, &Id32([5; 32]), Plan { remove: &gone, ..Default::default() }).unwrap();
+        assert!(c.data.len() < 60 << 10, "{}", c.data.len());
     }
 }

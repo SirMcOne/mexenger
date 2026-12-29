@@ -332,6 +332,34 @@ impl Relay {
         Ok(())
     }
 
+    pub async fn count_key_packages(&self, relay: &str, sess: &str, id: &Id32) -> Result<u32> {
+        #[derive(Deserialize)]
+        struct Count {
+            remaining: u32,
+        }
+        let r = ok(self.call("GET", relay, format!("box/{}/kp", b64(&id.0)), Some(sess.into()), vec![], vec![]).await?)?;
+        let c: Count = serde_json::from_slice(&r.body).map_err(|_| CoreError::Invalid("respuesta del relay"))?;
+        Ok(c.remaining)
+    }
+
+    /// Cada elemento va con su marca de último recurso.
+    pub async fn put_key_packages(&self, relay: &str, sess: &str, id: &Id32, items: Vec<(Vec<u8>, bool)>) -> Result<()> {
+        #[derive(Serialize)]
+        struct Item {
+            #[serde(with = "serde_bytes")]
+            data: Vec<u8>,
+            last_resort: bool,
+        }
+        let body = encode(&items.into_iter().map(|(data, last_resort)| Item { data, last_resort }).collect::<Vec<_>>());
+        ok(self.call("PUT", relay, format!("box/{}/kp", b64(&id.0)), Some(sess.into()), body, vec![]).await?)?;
+        Ok(())
+    }
+
+    pub async fn take_key_package(&self, relay: &str, id: &Id32, send: &Id32) -> Result<Vec<u8>> {
+        let path = format!("box/{}/kp/take", b64(&id.0));
+        Ok(ok(self.call("POST", relay, path, Some(b64(&send.0)), vec![], vec![]).await?)?.body)
+    }
+
     pub async fn create_log(&self, relay: &str, sess: &str, init: Vec<u8>, code: Option<&str>) -> Result<()> {
         ok(self.call("POST", relay, "log".into(), Some(sess.into()), init, access(code)).await?)?;
         Ok(())

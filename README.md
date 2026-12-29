@@ -45,6 +45,20 @@ mx --db alicia.db chats && mx --db alicia.db accept Bruno
 
 Y en dos terminales, `mx --db alicia.db chat Bruno` y `mx --db bruno.db chat Alicia`.
 
+## Grupos
+
+Los miembros deben ser contactos aceptados, y cada uno decide si se queda:
+
+```bash
+mx --db alicia.db group new Excursión Bruno Carla
+```
+
+```bash
+mx --db bruno.db chats && mx --db bruno.db accept Excursión
+```
+
+Después se usa como cualquier otra conversación. `mx group --help` muestra cómo añadir, quitar, nombrar administradores o salir, y `mx receipts` a quién le llegó un mensaje.
+
 ## Enviar archivos
 
 Hasta 100 MiB, cifrados antes de salir del equipo:

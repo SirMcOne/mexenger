@@ -109,7 +109,7 @@ Las entradas caducan a los 30 días, pero **el epoch vigente y `write_pk` se con
 | `GET /v1/box/{id}/kp` | Sesión | `{remaining}` |
 | `POST /v1/box/{id}/kp/take` | `send_token` | Entrega y elimina uno, de forma atómica. Sin de un solo uso, devuelve el `last_resort`; si tampoco hay, `410` |
 
-Máximo 100 elementos de 4 KiB. `take` está limitado a 10 por hora y token, para evitar agotar la reserva. Un buzón de reserva se comparte entre contactos, por lo que ese límite también es común.
+Máximo 100 elementos de 4 KiB. `take` está limitado a 10 por hora y token, para evitar agotar la reserva. Un buzón de reserva se comparte entre contactos, por lo que ese límite también es común. Ese buzón no recibe Welcomes: van a otro (02 §3.3).
 
 ### 4.5 Blobs
 

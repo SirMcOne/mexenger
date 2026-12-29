@@ -99,10 +99,13 @@ Un cierre en cualquier punto se recupera al arrancar. Un reenvío duplicado se d
 
 ### 4.4 Cambiar un grupo
 
-1. Preparar el commit y persistirlo como pendiente **sin aplicarlo**.
-2. Publicarlo en `PUT /v1/log/{log_id}/{epoch}`.
-3. `201`, o `200` si era un reintento idéntico: aplicarlo y enviar los Welcome.
-4. `409`: descartarlo, aplicar el commit ganador y volver a intentarlo si el cambio aún tiene sentido.
+1. Guardar lo que pide el usuario como intención. Para añadir a alguien, obtener antes un KeyPackage de su reserva; no hace falta que esté conectado.
+2. Preparar desde el estado vigente el commit que la cumple y persistirlo como pendiente **sin aplicarlo**.
+3. Publicarlo en `PUT /v1/log/{log_id}/{epoch}`.
+4. `201`, o `200` si era un reintento idéntico: aplicarlo y enviar los Welcome.
+5. `409`: descartarlo, aplicar el commit ganador y volver al paso 2 si el cambio aún hace falta.
+
+Quien es añadido decide si acepta; hasta entonces no envía acuses. El título y los administradores forman parte del estado MLS, así que también los ordena el log.
 
 ### 4.5 Enviar un adjunto
 

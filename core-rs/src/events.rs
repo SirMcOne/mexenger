@@ -15,9 +15,13 @@ pub const RECEIPT: &str = "receipt";
 pub const RESEND: &str = "message.resend";
 pub const SEQ_BASE: &str = "seq.base";
 pub const MEDIA_REQUEST: &str = "media.request";
+pub const LEAVE: &str = "conv.leave";
+/// Efímero: quien lo necesita más tarde recibe otro.
+pub const POOL: &str = "kp.pool";
 // Solo entre dispositivos propios.
 pub const SELF_CONTACTS: &str = "self.contacts";
 pub const SELF_DEVICE: &str = "self.device";
+pub const SELF_GROUPS: &str = "self.groups";
 pub const SELF_KP: &str = "self.kp";
 pub const SELF_ARCHIVE: &str = "self.archive";
 
@@ -108,7 +112,11 @@ pub struct SeqBase {
 }
 
 pub fn is_ephemeral(kind: &str) -> bool {
-    matches!(kind, RECEIPT | RESEND | SEQ_BASE | MEDIA_REQUEST)
+    matches!(kind, RECEIPT | RESEND | SEQ_BASE | MEDIA_REQUEST | POOL)
+}
+/// Lo que alguien escribe, frente al control de la conversación.
+pub fn is_content(kind: &str) -> bool {
+    matches!(kind, TEXT | MEDIA | EDIT | DELETE | MEDIA_REQUEST)
 }
 /// Los que se ven como un mensaje.
 pub fn is_shown(kind: &str) -> bool {

@@ -80,6 +80,8 @@ struct Segment {
     contacts: Vec<Contact>,
     events: Vec<Item>,
     marks: Vec<Mark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<groups::ArchivedGroup>,
 }
 #[derive(Serialize, Deserialize)]
 struct Contact {
@@ -490,6 +492,7 @@ impl Engine {
         let seq: i64 = t.query_row("SELECT next_seq FROM archive", [], |r| r.get(0))?;
         let mut size = 0;
         let mut users = BTreeSet::new();
+        let mut convs = BTreeSet::new();
         let mut events = Vec::new();
         let sql = format!(
             "SELECT e.event_id, e.conv_id, e.author_user, e.author_device, e.device_seq, e.hlc, e.type, e.body, e.received_at,
@@ -522,6 +525,7 @@ impl Engine {
             )?;
             t.execute("UPDATE messages SET mark_state = ?, mark_seq = ? WHERE event_id = ?", params![state, seq, event.event_id])?;
             users.extend(peer);
+            convs.insert(event.conv_id);
             events.push(Item { event, at, state });
         }
         let mut contacts = Vec::new();
@@ -537,17 +541,30 @@ impl Engine {
             contacts.push(c);
             t.execute("UPDATE contacts SET archive_hash = ?, archive_seq = ? WHERE user_id = ?", params![h, seq, user])?;
         }
+        let mut groups = Vec::new();
+        for (conv, old) in rows(t, "SELECT conv_id, archive_hash FROM conversations WHERE conv_type = 'group'", [], |r| {
+            Ok((r.get::<_, Id32>(0)?, r.get::<_, Option<Id32>>(1)?))
+        })? {
+            let mut g = self.archived_group(t, &conv)?;
+            let h = hash("mx/archive/group/v1", &encode(&g));
+            if old == Some(h) && !convs.contains(&conv) {
+                continue;
+            }
+            g.at = now;
+            groups.push(g);
+            t.execute("UPDATE conversations SET archive_hash = ?, archive_seq = ? WHERE conv_id = ?", params![h, seq, conv])?;
+        }
         // Acuses posteriores a la subida del mensaje.
         let sql = format!("SELECT event_id, s FROM (SELECT m.event_id, m.mark_state, {MARK} AS s FROM messages m) WHERE s > mark_state LIMIT 5000");
         let marks = rows(t, &sql, [], |r| Ok(Mark { event_id: r.get(0)?, state: r.get(1)? }))?;
         for m in &marks {
             t.execute("UPDATE messages SET mark_state = ?, mark_seq = ? WHERE event_id = ?", params![m.state, seq, m.event_id])?;
         }
-        if events.is_empty() && contacts.is_empty() && marks.is_empty() {
+        if events.is_empty() && contacts.is_empty() && marks.is_empty() && groups.is_empty() {
             return Ok(false);
         }
         let live = rows(t, "SELECT seq FROM archive_segments WHERE dropped = 0 ORDER BY seq", [], |r| Ok(r.get::<_, i64>(0)? as u64))?;
-        let data = seal(&key, &x.archive, &x.tag, seq as u64, &Segment { v: 1, live, list: decode(&me(t)?.list)?, contacts, events, marks });
+        let data = seal(&key, &x.archive, &x.tag, seq as u64, &Segment { v: 1, live, list: decode(&me(t)?.list)?, contacts, events, marks, groups });
         t.execute("INSERT INTO archive_segments (seq, data, size) VALUES (?,?,?)", params![seq, data, data.len() as i64])?;
         t.execute("UPDATE archive SET next_seq = next_seq + 1", [])?;
         Ok(true)
@@ -725,6 +742,9 @@ impl Engine {
         for c in &s.contacts {
             skip(self.absorb_contact(t, c, source))?;
         }
+        for g in &s.groups {
+            skip(self.absorb_group(t, g, source && is_admin(t)?))?;
+        }
         let mut convs = BTreeSet::new();
         for i in &s.events {
             let e = &i.event;
@@ -732,7 +752,7 @@ impl Engine {
                 t.query_row("SELECT peer_user FROM conversations WHERE conv_id = ?", [e.conv_id], |r| r.get(0)).optional()?;
             let own = e.author_user == me.user_id;
             if !matches!(&*e.kind, events::TEXT | events::MEDIA | events::EDIT | events::DELETE)
-                || !peer.flatten().is_some_and(|p| own || p == e.author_user)
+                || !peer.flatten().is_some_and(|p| own || p == e.author_user) && !groups::is_group(t, &e.conv_id)?
             {
                 continue;
             }
@@ -838,6 +858,9 @@ impl Engine {
         let now = self.now();
         let s: Signed = decode(body)?;
         let inv: Invite = s.peek()?;
+        if groups::is_group(t, &g.conv)? {
+            return self.on_group_rejoin(t, g, &s, &inv);
+        }
         let known: Option<(Id32, String)> = t
             .query_row(
                 "SELECT k.ik_pub, k.state FROM conversations v JOIN contacts k ON k.user_id = v.peer_user WHERE v.conv_id = ?",
@@ -857,7 +880,7 @@ impl Engine {
         if !self.join_invite(t, &me, &s, &inv)? {
             return Ok(()); // Otro de sus avisos ya abrió la conversación.
         }
-        self.notice(t, &g.conv, "device_added", now)?;
+        self.notice(t, &g.conv, "device_added", Some(&identity::user_id(&ik)), None, None)?;
         // Lo que el dispositivo perdido no confirmó haber recibido.
         let sql = "SELECT e.device_seq FROM events e JOIN messages m USING (event_id)
                    WHERE e.conv_id = ? AND e.author_device = ? AND m.status IN ('pending','sent') AND m.deleted = 0
@@ -912,6 +935,7 @@ fn use_storage(t: &Connection, s: Option<&Storage>) -> Result<()> {
         t.execute("UPDATE events SET archive_seq = NULL, archive_body = 0 WHERE archive_seq IS NOT NULL", [])?;
         t.execute("UPDATE messages SET mark_state = 0, mark_seq = NULL", [])?;
         t.execute("UPDATE contacts SET archive_hash = NULL, archive_seq = NULL", [])?;
+        t.execute("UPDATE conversations SET archive_hash = NULL, archive_seq = NULL", [])?;
         t.execute("UPDATE archive_keys SET uploaded = 0", [])?;
         t.execute("UPDATE media SET archived = 0", [])?;
         t.execute("UPDATE archive SET last_upload_at = NULL, target = ?", [new])?;
@@ -931,6 +955,7 @@ fn requeue(t: &Connection, seq: i64) -> Result<()> {
     t.execute("UPDATE events SET archive_seq = NULL, archive_body = 0 WHERE archive_seq = ?", [seq])?;
     t.execute("UPDATE messages SET mark_state = 0, mark_seq = NULL WHERE mark_seq = ?", [seq])?;
     t.execute("UPDATE contacts SET archive_hash = NULL, archive_seq = NULL WHERE archive_seq = ?", [seq])?;
+    t.execute("UPDATE conversations SET archive_hash = NULL, archive_seq = NULL WHERE archive_seq = ?", [seq])?;
     Ok(())
 }
 
@@ -991,7 +1016,7 @@ mod tests {
         c.execute_batch("CREATE TABLE archive_keys (ak_id BLOB, ak BLOB, stamp TEXT)").unwrap();
         let k = ArchiveKey { ak_id: Id16::random(), ak: Id32::random(), stamp: String::new() };
         let a = Id32::random();
-        let s = |n| Segment { v: 1, live: vec![1; n], list: Signed { body: vec![], sig: vec![] }, contacts: vec![], events: vec![], marks: vec![] };
+        let s = |n| Segment { v: 1, live: vec![1; n], list: Signed { body: vec![], sig: vec![] }, contacts: vec![], events: vec![], marks: vec![], groups: vec![] };
         let b = seal(&k, &a, "x", 3, &s(2));
         assert!(unseal(&c, &a, "x", 3, &b).is_err(), "sin la clave");
         c.execute("INSERT INTO archive_keys VALUES (?,?,'')", params![k.ak_id, k.ak]).unwrap();

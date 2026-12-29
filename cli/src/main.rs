@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use core_rs::{
-    Change, ContactState, CoreError, DeviceInfo, DeviceStatus, Engine, FileState, FileView, Id16, Id32, MessageView, NewFile, Notice, Options, Profile, Status,
+    Change, ContactState, CoreError, DeviceInfo, DeviceStatus, Engine, FileState, FileView, Id16, Id32, MessageView, NewFile, Notice, NoticeKind, Options, Person, Profile, Status,
     Storage,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -72,7 +72,7 @@ enum Cmd {
     Join { invite: String },
     /// Lista las conversaciones
     Chats,
-    /// Acepta una solicitud
+    /// Acepta una solicitud, o haber sido añadido a un grupo
     Accept { chat: String },
     /// Bloquea a un contacto
     Block { chat: String },
@@ -107,6 +107,13 @@ enum Cmd {
     },
     /// Renueva las claves de la conversación
     Rotate { chat: String },
+    /// Conversaciones de grupo
+    Group {
+        #[command(subcommand)]
+        cmd: GroupCmd,
+    },
+    /// Muestra a quién le llegó un mensaje propio de grupo
+    Receipts { chat: String, message: String },
     /// Copia de seguridad cifrada en un almacenamiento tuyo
     Backup {
         #[command(subcommand)]
@@ -116,6 +123,33 @@ enum Cmd {
     Sync,
     /// Conversación en vivo
     Chat { chat: String },
+}
+
+/// Los contactos se indican por su nombre o por el identificador de su
+/// conversación; los miembros, por su nombre o identificador.
+#[derive(Subcommand)]
+enum GroupCmd {
+    /// Crea un grupo con contactos tuyos
+    New { title: String, contacts: Vec<String> },
+    /// Muestra los miembros
+    Info { chat: String },
+    /// Añade contactos tuyos
+    Add { chat: String, contacts: Vec<String> },
+    /// Quita a un miembro
+    Remove { chat: String, member: String },
+    /// Nombra administrador a un miembro
+    Admin {
+        chat: String,
+        member: String,
+        /// Deja de serlo
+        #[arg(long)]
+        off: bool,
+    },
+    Rename { chat: String, title: String },
+    /// Sale del grupo, o rechaza haber sido añadido
+    Leave { chat: String },
+    /// Reinicia un grupo que dejó de funcionar
+    Restart { chat: String },
 }
 
 /// Las contraseñas se piden por la entrada estándar si no están en el entorno.
@@ -203,12 +237,95 @@ fn find_device(e: &Engine, q: &str) -> Res<DeviceInfo> {
     }
 }
 
-fn line(peer: &str, m: &MessageView) -> String {
-    if let Some(n) = m.notice {
-        let what = if n == Notice::DeviceAdded { "añadió" } else { "quitó" };
-        return format!("— {} {what} un dispositivo —", clean(peer));
+fn find_contacts(e: &Engine, q: &[String]) -> Res<Vec<Id32>> {
+    let all = e.conversations()?;
+    q.iter()
+        .map(|q| {
+            let c = all.iter().filter(|c| c.peer.is_some() && (c.peer_name == *q || c.conv_id.to_string().starts_with(q)));
+            match c.collect::<Vec<_>>()[..] {
+                [c] => Ok(c.peer.unwrap_or(c.conv_id)),
+                [] => Err(format!("no hay ningún contacto «{q}»").into()),
+                _ => Err(format!("hay varios contactos «{q}»: usa el identificador").into()),
+            }
+        })
+        .collect()
+}
+fn find_member(e: &Engine, c: Id32, q: &str) -> Res<Id32> {
+    let all = e.group_info(c)?.members;
+    let hits: Vec<_> = all.iter().filter(|m| m.user_id.to_string().starts_with(q) || m.name == q).collect();
+    match hits[..] {
+        [m] => Ok(m.user_id),
+        [] => Err("no hay ningún miembro con ese nombre o identificador".into()),
+        _ => Err("hay varios miembros posibles: usa el identificador".into()),
     }
-    let who = if m.own { "yo" } else { peer };
+}
+
+async fn group(e: &Engine, cmd: GroupCmd) -> Res {
+    match cmd {
+        GroupCmd::New { title, contacts } => println!("{}", e.create_group(&title, &find_contacts(e, &contacts)?)?),
+        GroupCmd::Info { chat } => {
+            sync(e).await?;
+            let g = e.group_info(find(e, &chat)?)?;
+            println!("{}{}", clean(&g.title), if g.broken { " [no funciona: un administrador puede reiniciarlo]" } else { "" });
+            for m in g.members {
+                let mut notes = vec![];
+                for (on, what) in [
+                    (m.me, "tú"),
+                    (m.admin, "administrador"),
+                    (m.pending, "alta pendiente"),
+                    (!m.me && !m.contact, "no es contacto tuyo"),
+                    (m.verified, "verificado"),
+                ] {
+                    if on {
+                        notes.push(what);
+                    }
+                }
+                println!("{:.12}  {}  {}", m.user_id.to_string(), clean(&m.name), notes.join(", "));
+            }
+            return Ok(());
+        }
+        GroupCmd::Add { chat, contacts } => e.add_members(find(e, &chat)?, &find_contacts(e, &contacts)?)?,
+        GroupCmd::Remove { chat, member } => {
+            let c = find(e, &chat)?;
+            e.remove_member(c, find_member(e, c, &member)?)?;
+        }
+        GroupCmd::Admin { chat, member, off } => {
+            let c = find(e, &chat)?;
+            e.set_group_admin(c, find_member(e, c, &member)?, !off)?;
+        }
+        GroupCmd::Rename { chat, title } => e.rename_group(find(e, &chat)?, &title)?,
+        GroupCmd::Leave { chat } => e.leave_group(find(e, &chat)?)?,
+        GroupCmd::Restart { chat } => e.restart_group(find(e, &chat)?)?,
+    }
+    sync(e).await
+}
+
+fn notice(me: Id32, n: &Notice) -> String {
+    let own = |p: &Option<Person>| p.as_ref().is_some_and(|p| p.user_id == me);
+    let name = |p: &Option<Person>| p.as_ref().map_or("alguien".into(), |p| clean(&p.name));
+    let by = if own(&n.actor) { "tú".into() } else { name(&n.actor) };
+    let to = name(&n.subject);
+    // Lo que alguien hace a otro, o a quien lee.
+    let did = |what: &str| if own(&n.subject) { format!("{by} te {what}") } else { format!("{by} {what} a {to}") };
+    match n.kind {
+        NoticeKind::DeviceAdded => format!("{by}: dispositivo añadido"),
+        NoticeKind::DeviceRemoved => format!("{by}: dispositivo quitado"),
+        NoticeKind::GroupCreated => format!("grupo creado por {by}"),
+        NoticeKind::MemberAdded => did("añadió"),
+        NoticeKind::MemberRemoved => did("quitó"),
+        NoticeKind::MemberLeft => format!("{by} salió"),
+        NoticeKind::AdminAdded => did("nombró administrador"),
+        NoticeKind::AdminRemoved => did("quitó como administrador"),
+        NoticeKind::GroupRenamed => format!("{by} cambió el nombre a «{}»", clean(n.title.as_deref().unwrap_or_default())),
+        NoticeKind::GroupRestarted => format!("grupo reiniciado por {by}"),
+    }
+}
+
+fn line(me: Id32, m: &MessageView) -> String {
+    if let Some(n) = &m.notice {
+        return format!("— {} —", notice(me, n));
+    }
+    let who = m.author.as_ref().map_or("yo", |a| &a.name);
     let mark = match m.status {
         Status::Pending => " (en cola)",
         Status::Sent => " ✓",
@@ -442,9 +559,12 @@ async fn run() -> Res {
             sync(&e).await?;
             for c in e.conversations()? {
                 let state = match c.contact {
+                    _ if c.left => " [ya no estás]",
+                    ContactState::Requested if c.peer.is_none() => " [te han añadido: accept o group leave]",
                     ContactState::Requested => " [solicitud]",
                     ContactState::Blocked => " [bloqueado]",
                     ContactState::Accepted if c.rejoining => " [esperando a que se conecte]",
+                    ContactState::Accepted if !c.usable && c.peer.is_none() => " [un administrador debe reiniciarlo]",
                     ContactState::Accepted if !c.usable => " [necesita otra invitación]",
                     ContactState::Accepted if c.verified => " [verificado]",
                     ContactState::Accepted => "",
@@ -469,7 +589,7 @@ async fn run() -> Res {
             let id = e.send_file(c, f, NewFile { name, mime: mime(&path).into(), thumbnail: None })?;
             sync(&e).await?;
             if let Some(m) = e.messages(c, None, 20)?.iter().find(|m| m.event_id == id) {
-                println!("{}", line("", m));
+                println!("{}", line(e.user_id()?, m));
             }
         }
         Cmd::Save { chat, message, to } => {
@@ -502,6 +622,15 @@ async fn run() -> Res {
             e.rotate_keys(find(&e, &chat)?)?;
             sync(&e).await?;
         }
+        Cmd::Group { cmd } => group(&e, cmd).await?,
+        Cmd::Receipts { chat, message } => {
+            sync(&e).await?;
+            find(&e, &chat)?;
+            for r in e.message_receipts(Id16::from_hex(&message)?)? {
+                let state = if r.read { "leído" } else if r.delivered_at.is_some() { "entregado" } else { "aún no" };
+                println!("{}: {state}", clean(&r.person.name));
+            }
+        }
         Cmd::Backup { cmd } => backup(&e, cmd).await?,
         Cmd::Sync => sync(&e).await?,
         Cmd::Chat { chat } => live(e, &chat).await?,
@@ -532,21 +661,17 @@ async fn link(e: &Engine) -> Res {
     Ok(())
 }
 
-fn peer(e: &Engine, c: Id32) -> Res<String> {
-    Ok(e.conversations()?.into_iter().find(|x| x.conv_id == c).map(|x| x.peer_name).unwrap_or_default())
-}
-
 fn show(e: &Engine, c: Id32, n: u32) -> Res {
-    let name = peer(e, c)?;
+    let me = e.user_id()?;
     for m in e.messages(c, None, n)?.iter().rev() {
-        println!("{}", line(&name, m));
+        println!("{}", line(me, m));
     }
     Ok(())
 }
 
 async fn live(e: Arc<Engine>, chat: &str) -> Res {
     let c = find(&e, chat)?;
-    let name = peer(&e, c)?;
+    let me = e.user_id()?;
     let mut changes = e.subscribe();
     show(&e, c, 20)?;
     e.mark_read(c)?;
@@ -568,7 +693,7 @@ async fn live(e: Arc<Engine>, chat: &str) -> Res {
                 }
                 let new: Vec<_> = e.messages(c, None, 100)?.into_iter().filter(|m| seen.insert(m.event_id)).collect();
                 for m in new.iter().rev() {
-                    println!("{}", line(&name, m));
+                    println!("{}", line(me, m));
                 }
                 if !new.is_empty() {
                     e.mark_read(c)?;

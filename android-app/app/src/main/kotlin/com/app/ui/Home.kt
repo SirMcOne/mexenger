@@ -56,6 +56,7 @@ import kotlinx.coroutines.withContext
 private const val LIST = "list"
 private const val INVITE = "invite"
 private const val ACCEPT = "accept"
+private const val GROUP = "group"
 private const val SETTINGS = "settings"
 private const val DEVICES = "devices"
 private const val BACKUP = "backup"
@@ -90,10 +91,11 @@ fun Home(app: App, core: Core, request: MutableStateFlow<MainActivity.Request?>,
             link = ""
             screen = it
         }
+        GROUP -> NewGroup(core, chats.orEmpty(), back) { screen = it }
         SETTINGS -> Settings(app, core, revoked, back) { screen = it }
         BACKUP -> Backup(app.session, core, back)
         DEVICES -> Devices(core, back)
-        else -> chats?.find { it.convId == screen }?.let { Chat(app, core, it, revoked, back) }
+        else -> chats?.find { it.convId == screen }?.let { Chat(app, core, it, chats.orEmpty(), revoked, back) }
     }
 }
 
@@ -107,7 +109,10 @@ private fun Chats(chats: List<Conversation>?, revoked: Boolean, open: (String) -
                 Text(stringResource(R.string.revoked), color = MaterialTheme.colorScheme.error)
             } else {
                 Wide(R.string.invite_new) { open(INVITE) }
-                TextButton({ open(ACCEPT) }, Modifier.fillMaxWidth()) { Text(stringResource(R.string.invite_accept)) }
+                Row(Modifier.fillMaxWidth(), Arrangement.SpaceEvenly) {
+                    TextButton({ open(ACCEPT) }) { Text(stringResource(R.string.invite_accept)) }
+                    TextButton({ open(GROUP) }) { Text(stringResource(R.string.group_new)) }
+                }
             }
         }
     }) { padding ->
@@ -130,10 +135,11 @@ private fun Chats(chats: List<Conversation>?, revoked: Boolean, open: (String) -
 }
 
 @Composable
-private fun Conversation.summary() = when (contact) {
-    ContactState.REQUESTED -> stringResource(R.string.request)
-    ContactState.BLOCKED -> stringResource(R.string.blocked)
-    ContactState.ACCEPTED -> preview.orEmpty()
+private fun Conversation.summary() = when {
+    left -> stringResource(R.string.group_left)
+    contact == ContactState.REQUESTED -> stringResource(if (isGroup) R.string.group_request else R.string.request)
+    contact == ContactState.BLOCKED -> stringResource(R.string.blocked)
+    else -> preview.orEmpty()
 }
 
 @Composable

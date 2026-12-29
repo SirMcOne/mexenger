@@ -63,6 +63,14 @@ pub fn safety_code(a: &Id32, b: &Id32) -> String {
         .join(" ")
 }
 
+/// Nombres de personas, dispositivos y grupos.
+pub fn check_name(n: &str) -> Result<()> {
+    if n.trim().is_empty() || n.len() > 128 || n.chars().any(char::is_control) {
+        return Err(CoreError::Invalid("nombre"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceCert {
     pub v: u8,

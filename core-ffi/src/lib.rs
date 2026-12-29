@@ -69,12 +69,17 @@ pub enum Status {
 #[derive(uniffi::Record)]
 pub struct Conversation {
     pub conv_id: String,
+    /// Identificador del contacto. Nulo en un grupo.
+    pub peer: Option<String>,
+    /// Nombre del contacto o título del grupo.
     pub peer_name: String,
     pub contact: ContactState,
     pub verified: bool,
     pub usable: bool,
-    /// Recuperada: espera a que el contacto se conecte.
+    /// Recuperada: espera a que alguien se conecte.
     pub rejoining: bool,
+    /// Grupo del que salimos o nos quitaron.
+    pub left: bool,
     pub last_text: Option<String>,
     /// Nombre del archivo, si es lo último.
     pub last_file: Option<String>,
@@ -84,6 +89,8 @@ pub struct Conversation {
 pub struct Message {
     pub event_id: String,
     pub own: bool,
+    /// Autor de un mensaje recibido.
+    pub author: Option<Person>,
     /// Nulo si es un archivo o si se eliminó.
     pub text: Option<String>,
     pub file: Option<FileInfo>,
@@ -169,11 +176,88 @@ impl FileReader {
         Ok(self.0.lock().unwrap_or_else(|p| p.into_inner()).read_at(offset, max as usize)?)
     }
 }
-/// Cambio en los dispositivos del contacto.
+/// `name` lo eligió otra persona.
+#[derive(uniffi::Record)]
+pub struct Person {
+    pub user_id: String,
+    pub name: String,
+}
+impl From<core_rs::Person> for Person {
+    fn from(p: core_rs::Person) -> Self {
+        Self { user_id: p.user_id.to_string(), name: p.name }
+    }
+}
+/// Algo que hizo `actor`, quizá a `subject`. Nulos si no se conocen.
+#[derive(uniffi::Record)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub actor: Option<Person>,
+    pub subject: Option<Person>,
+    /// Título nuevo del grupo.
+    pub title: Option<String>,
+}
 #[derive(uniffi::Enum)]
-pub enum Notice {
+pub enum NoticeKind {
     DeviceAdded,
     DeviceRemoved,
+    GroupCreated,
+    MemberAdded,
+    MemberRemoved,
+    MemberLeft,
+    AdminAdded,
+    AdminRemoved,
+    GroupRenamed,
+    GroupRestarted,
+}
+impl From<core_rs::Notice> for Notice {
+    fn from(n: core_rs::Notice) -> Self {
+        use core_rs::NoticeKind as K;
+        Self {
+            kind: match n.kind {
+                K::DeviceAdded => NoticeKind::DeviceAdded,
+                K::DeviceRemoved => NoticeKind::DeviceRemoved,
+                K::GroupCreated => NoticeKind::GroupCreated,
+                K::MemberAdded => NoticeKind::MemberAdded,
+                K::MemberRemoved => NoticeKind::MemberRemoved,
+                K::MemberLeft => NoticeKind::MemberLeft,
+                K::AdminAdded => NoticeKind::AdminAdded,
+                K::AdminRemoved => NoticeKind::AdminRemoved,
+                K::GroupRenamed => NoticeKind::GroupRenamed,
+                K::GroupRestarted => NoticeKind::GroupRestarted,
+            },
+            actor: n.actor.map(Into::into),
+            subject: n.subject.map(Into::into),
+            title: n.title,
+        }
+    }
+}
+#[derive(uniffi::Record)]
+pub struct Member {
+    pub user_id: String,
+    pub name: String,
+    pub me: bool,
+    pub admin: bool,
+    /// Lo aceptamos como contacto. Si no, el nombre lo eligió otro miembro.
+    pub contact: bool,
+    pub verified: bool,
+    /// Alta aún sin publicar.
+    pub pending: bool,
+}
+#[derive(uniffi::Record)]
+pub struct GroupInfo {
+    pub title: String,
+    /// Podemos cambiar miembros y título.
+    pub admin: bool,
+    pub members: Vec<Member>,
+    /// Dejó de funcionar: un administrador puede reiniciarlo.
+    pub broken: bool,
+}
+#[derive(uniffi::Record)]
+pub struct Receipt {
+    pub person: Person,
+    /// Nulo si aún no le llegó.
+    pub delivered_at: Option<i64>,
+    pub read: bool,
 }
 #[derive(uniffi::Enum)]
 pub enum DeviceStatus {
@@ -257,6 +341,9 @@ impl From<core_rs::SyncSummary> for SyncSummary {
 
 fn id32(s: &str) -> Result<Id32> {
     Ok(Id32::from_hex(s)?)
+}
+fn ids(v: Vec<String>) -> Result<Vec<Id32>> {
+    v.iter().map(|s| id32(s)).collect()
 }
 fn id16(s: &str) -> Result<Id16> {
     Ok(Id16::from_hex(s)?)
@@ -361,6 +448,8 @@ impl Core {
         let v = self.0.conversations()?.into_iter();
         Ok(v.map(|c| Conversation {
             conv_id: c.conv_id.to_string(),
+            peer: c.peer.map(|p| p.to_string()),
+            left: c.left,
             peer_name: c.peer_name,
             contact: match c.contact {
                 core_rs::ContactState::Requested => ContactState::Requested,
@@ -382,6 +471,7 @@ impl Core {
         Ok(v.map(|m| Message {
             event_id: m.event_id.to_string(),
             own: m.own,
+            author: m.author.map(Into::into),
             text: m.text,
             file: m.file.map(Into::into),
             edited: m.edited,
@@ -395,12 +485,51 @@ impl Core {
             },
             at: m.at,
             cursor: m.cursor,
-            notice: m.notice.map(|n| match n {
-                core_rs::Notice::DeviceAdded => Notice::DeviceAdded,
-                core_rs::Notice::DeviceRemoved => Notice::DeviceRemoved,
-            }),
+            notice: m.notice.map(Into::into),
         })
         .collect())
+    }
+    /// Crea un grupo con contactos aceptados. No necesita conexión.
+    pub fn create_group(&self, title: String, users: Vec<String>) -> Result<String> {
+        Ok(self.0.create_group(&title, &ids(users)?)?.to_string())
+    }
+    pub fn group_info(&self, conv_id: String) -> Result<GroupInfo> {
+        let g = self.0.group_info(id32(&conv_id)?)?;
+        let members = g.members.into_iter().map(|m| Member {
+            user_id: m.user_id.to_string(),
+            name: m.name,
+            me: m.me,
+            admin: m.admin,
+            contact: m.contact,
+            verified: m.verified,
+            pending: m.pending,
+        });
+        Ok(GroupInfo { title: g.title, admin: g.admin, members: members.collect(), broken: g.broken })
+    }
+    pub fn add_members(&self, conv_id: String, users: Vec<String>) -> Result<()> {
+        Ok(self.0.add_members(id32(&conv_id)?, &ids(users)?)?)
+    }
+    /// También cancela un alta pendiente.
+    pub fn remove_member(&self, conv_id: String, user: String) -> Result<()> {
+        Ok(self.0.remove_member(id32(&conv_id)?, id32(&user)?)?)
+    }
+    pub fn set_group_admin(&self, conv_id: String, user: String, admin: bool) -> Result<()> {
+        Ok(self.0.set_group_admin(id32(&conv_id)?, id32(&user)?, admin)?)
+    }
+    pub fn rename_group(&self, conv_id: String, title: String) -> Result<()> {
+        Ok(self.0.rename_group(id32(&conv_id)?, &title)?)
+    }
+    /// Sale del grupo, o rechaza haber sido añadido.
+    pub fn leave_group(&self, conv_id: String) -> Result<()> {
+        Ok(self.0.leave_group(id32(&conv_id)?)?)
+    }
+    pub fn restart_group(&self, conv_id: String) -> Result<()> {
+        Ok(self.0.restart_group(id32(&conv_id)?)?)
+    }
+    /// A quién le llegó un mensaje propio de grupo.
+    pub fn message_receipts(&self, event_id: String) -> Result<Vec<Receipt>> {
+        let v = self.0.message_receipts(id16(&event_id)?)?.into_iter();
+        Ok(v.map(|r| Receipt { person: r.person.into(), delivered_at: r.delivered_at, read: r.read }).collect())
     }
     pub fn send_text(&self, conv_id: String, text: String) -> Result<String> {
         Ok(self.0.send_text(id32(&conv_id)?, &text)?.to_string())

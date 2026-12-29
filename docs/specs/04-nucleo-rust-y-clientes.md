@@ -60,17 +60,19 @@ El esquema vigente es [`core-rs/src/db/`](../../core-rs/src/db) (`schema.sql` y 
 | `local_device`, `contacts`, `conversations` | Identidad propia, contactos y conversaciones |
 | `groups`, `pending_commits` | Grupos MLS de cada conversación, su log y el commit propio sin confirmar |
 | `own_mailboxes`, `peer_mailboxes` | Buzones propios y direcciones ajenas, por grupo |
+| `members`, `people` | Últimos miembros conocidos de cada grupo y los que no son contactos |
+| `group_ops`, `taken_kps` | Cambios de grupo por hacer y KeyPackages ya obtenidos para ellos |
+| `pool_kps`, `pool_told`, `peer_pools` | Reserva propia, quién la conoce y reservas ajenas |
 | `inbound_raw`, `seen_blobs`, `outbox` | Entrada y salida resistentes a cierres |
 | `events` | Fuente de verdad, append-only. Un borrado vacía `body` |
 | `messages` | Vista para la UI, reconstruible desde `events` |
-| `receipts`, `pending_receipts`, `gaps` | Acuses y detección de pérdidas |
+| `receipts`, `recipients`, `pending_receipts`, `gaps` | Acuses, destinatarios de cada mensaje de grupo y detección de pérdidas |
 | `archive*` | Archivo BYOS: lugar, claves, segmentos propios y ajenos leídos |
 | `media` | Adjuntos: clave, trozos y transferencia en curso |
 | `routes`, `seen_rejoins` | Vuelta a las conversaciones tras recuperar |
 
 - Una conversación puede tener varios grupos (creación simultánea, reinicio, cambio de suite). Se envía por el activo de menor identificador y se recibe de todos.
 - Si llega otro `event_id` con una secuencia ya usada, se descarta sin bloquear la cola.
-- Fases posteriores añaden, mediante migraciones, `peer_kp_pools`.
 - La búsqueda de texto usará FTS5 en la misma base cifrada. Al borrar un mensaje se elimina también del índice.
 - Los adjuntos se guardan cifrados con su propia clave en la carpeta `<base>.media`. Si se mueve la base, debe moverse también la carpeta.
 - Un evento recibido por una versión que no lo conocía se muestra al actualizar.

@@ -125,7 +125,7 @@ async fn recovery_from_phrase() {
     b.send_text(c, "¡bien!").unwrap();
     settle(&mut a, &mut b).await;
     let view = b.view(c);
-    assert_eq!(view.iter().filter(|m| m.notice == Some(Notice::DeviceAdded)).count(), 1, "Bruno recibe un aviso");
+    assert_eq!(view.iter().filter(|m| m.notice.as_ref().is_some_and(|x| x.kind == NoticeKind::DeviceAdded)).count(), 1, "Bruno recibe un aviso");
     assert!(!b.conversations().unwrap()[0].verified && b.safety_code(c).unwrap() == a.safety_code(c).unwrap());
     let plain = |n: &Node| n.view(c).into_iter().filter(|m| m.notice.is_none()).map(|m| m.text).collect::<Vec<_>>();
     assert_eq!(plain(&a), plain(&b));

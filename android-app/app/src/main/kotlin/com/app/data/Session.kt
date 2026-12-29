@@ -13,6 +13,7 @@ import com.app.core.Core
 import com.app.core.Device
 import com.app.core.DeviceStatus
 import com.app.core.Message
+import com.app.core.GroupInfo
 import com.app.core.MxException
 import com.app.core.createCore
 import com.app.core.linkCore
@@ -186,6 +187,8 @@ fun Core.conversationsFlow(): Flow<List<Conversation>> = observe({ true }) { con
 fun Core.archiveFlow(): Flow<ArchiveStatus> = observe({ it is Change.Archive }) { archiveStatus() }
 
 fun Core.devicesFlow(): Flow<List<Device>> = observe({ it is Change.Devices }) { devices() }
+
+fun Core.groupFlow(convId: String): Flow<GroupInfo> = observe({ it is Change.Conversations }) { groupInfo(convId) }
 
 /** Los [limit] mensajes más recientes, del más nuevo al más antiguo. */
 fun Core.messagesFlow(convId: String, limit: Int): Flow<List<Message>> =

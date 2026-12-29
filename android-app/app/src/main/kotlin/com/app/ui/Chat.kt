@@ -34,6 +34,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -59,24 +60,33 @@ import com.app.core.Conversation
 import com.app.core.Core
 import com.app.core.FileState
 import com.app.core.Message
-import com.app.core.Notice
 import com.app.core.Status
 import com.app.data.export
 import com.app.data.messagesFlow
 import java.io.IOException
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val PAGE = 50
 
-private enum class Dialog { VERIFY, BLOCK }
+private enum class Dialog { VERIFY, BLOCK, LEAVE }
 private enum class FileAction { DOWNLOAD, VIEW, OPEN, SAVE, SHARE }
 
 @Composable
-fun Chat(app: App, core: Core, conv: Conversation, revoked: Boolean, back: () -> Unit) {
+fun Chat(app: App, core: Core, conv: Conversation, chats: List<Conversation>, revoked: Boolean, back: () -> Unit) {
     val id = conv.convId
+    val group = conv.isGroup
+    var details by rememberSaveable(id) { mutableStateOf(false) }
+    if (details) {
+        Group(core, conv, chats, revoked) { details = false }
+        return
+    }
     val actions = rememberActions()
+    val me by produceState("", core) { value = withContext(Dispatchers.IO) { core.userId() } }
+    var receipts by remember { mutableStateOf<String?>(null) }
     var limit by rememberSaveable(id) { mutableIntStateOf(PAGE) }
     val messages by remember(id, limit) { core.messagesFlow(id, limit) }.collectAsStateWithLifecycle(emptyList())
     var draft by rememberSaveable(id) { mutableStateOf("") }
@@ -126,24 +136,28 @@ fun Chat(app: App, core: Core, conv: Conversation, revoked: Boolean, back: () ->
     LaunchedEffect(newest) { if (list.firstVisibleItemIndex <= 1) list.scrollToItem(0) }
 
     Screen(conv.peerName, actions, back, menu = {
-        TextButton({ dialog = Dialog.VERIFY }) {
+        if (group) TextButton({ details = true }) { Text(stringResource(R.string.group_members)) }
+        else TextButton({ dialog = Dialog.VERIFY }) {
             Text(stringResource(if (conv.verified) R.string.verified else R.string.verify))
         }
     }, bottom = {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(12.dp)) {
             when {
                 revoked -> Text(stringResource(R.string.revoked))
+                conv.left -> Text(stringResource(R.string.group_left))
                 conv.contact == ContactState.REQUESTED -> {
-                    Text(stringResource(R.string.request_text, conv.peerName))
+                    Text(if (group) stringResource(R.string.group_request_text) else stringResource(R.string.request_text, conv.peerName))
                     Row(Modifier.fillMaxWidth(), Arrangement.End) {
-                        TextButton({ dialog = Dialog.BLOCK }) { Text(stringResource(R.string.block)) }
+                        if (group) TextButton({ dialog = Dialog.LEAVE }) { Text(stringResource(R.string.group_leave)) }
+                        else TextButton({ dialog = Dialog.BLOCK }) { Text(stringResource(R.string.block)) }
                         TextButton({ actions.run { core.acceptContact(id) } }) { Text(stringResource(R.string.accept)) }
                     }
                 }
                 conv.contact == ContactState.BLOCKED ->
                     TextButton({ actions.run { core.acceptContact(id) } }) { Text(stringResource(R.string.unblock)) }
+                conv.rejoining && group -> Text(stringResource(R.string.group_rejoining))
                 conv.rejoining -> Text(stringResource(R.string.rejoining, conv.peerName))
-                !conv.usable -> Text(stringResource(R.string.unusable))
+                !conv.usable -> Text(stringResource(if (group) R.string.group_broken else R.string.unusable))
                 else -> Composer(draft, { draft = it }, editing != null, !actions.busy, { editing = null; draft = "" }, { Attach(core, id, actions) }) {
                     val text = draft.trim()
                     val target = editing
@@ -161,12 +175,12 @@ fun Chat(app: App, core: Core, conv: Conversation, revoked: Boolean, back: () ->
             items(messages, { it.eventId }) { m ->
                 val notice = m.notice
                 if (notice != null) {
-                    val text = if (notice == Notice.DEVICE_ADDED) R.string.notice_added else R.string.notice_removed
                     Text(
-                        stringResource(text, conv.peerName), Modifier.fillMaxWidth().padding(8.dp), textAlign = TextAlign.Center,
+                        notice.text(me), Modifier.fillMaxWidth().padding(8.dp), textAlign = TextAlign.Center,
                         style = MaterialTheme.typography.bodySmall,
                     )
-                } else Bubble(m, accepted && !revoked,
+                } else Bubble(m, group, accepted && !revoked && !conv.left,
+                    onInfo = { receipts = m.eventId },
                     onEdit = { editing = m.eventId; draft = m.text.orEmpty() },
                     onDelete = { deleting = m.eventId },
                     onResend = { actions.run { core.resend(m.eventId) } },
@@ -189,8 +203,9 @@ fun Chat(app: App, core: Core, conv: Conversation, revoked: Boolean, back: () ->
             external { context.hand(Intent.ACTION_VIEW, m.eventId, m.file!!, "") }
         }
     }
+    receipts?.let { Receipts(core, it, actions) { receipts = null } }
     deleting?.let { target ->
-        Confirm(stringResource(R.string.delete), stringResource(R.string.delete_note), stringResource(R.string.delete), { deleting = null }) {
+        Confirm(stringResource(R.string.delete), stringResource(if (group) R.string.group_delete_note else R.string.delete_note), stringResource(R.string.delete), { deleting = null }) {
             actions.run { core.deleteMessage(id, target) }
         }
     }
@@ -198,6 +213,7 @@ fun Chat(app: App, core: Core, conv: Conversation, revoked: Boolean, back: () ->
         Dialog.BLOCK -> Confirm(stringResource(R.string.block), stringResource(R.string.block_note), stringResource(R.string.block), { dialog = null }) {
             actions.run { core.blockContact(id) }
         }
+        Dialog.LEAVE -> LeaveGroup(core, id, actions) { dialog = null }
         Dialog.VERIFY -> Verify(core, conv, actions, { dialog = null }) { dialog = Dialog.BLOCK }
         null -> {}
     }
@@ -220,7 +236,8 @@ private fun Composer(
 
 @Composable
 private fun Bubble(
-    m: Message, accepted: Boolean, onEdit: () -> Unit, onDelete: () -> Unit, onResend: () -> Unit, onFile: (FileAction) -> Unit,
+    m: Message, group: Boolean, accepted: Boolean, onInfo: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit, onResend: () -> Unit,
+    onFile: (FileAction) -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
     val clipboard = LocalClipboard.current
@@ -244,6 +261,7 @@ private fun Bubble(
                 }
                 .padding(12.dp, 8.dp),
         ) {
+            m.author?.takeIf { group }?.let { Text(it.name, color = colors.primary, style = MaterialTheme.typography.labelMedium) }
             if (text != null) Text(text, color = ink) else if (file != null) FileContent(file, ink) else Text(stringResource(R.string.deleted), color = ink, fontStyle = FontStyle.Italic)
             Text(m.footer(), style = MaterialTheme.typography.labelSmall, color = ink)
             DropdownMenu(menu, { menu = false }) {
@@ -261,6 +279,7 @@ private fun Bubble(
                 } else entry(R.string.copy) {
                     scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("", text))) }
                 }
+                if (m.own && group) entry(R.string.message_info, onInfo)
                 if (m.own && accepted) {
                     if (m.status == Status.EXPIRED) entry(R.string.resend, onResend)
                     if (file == null) entry(R.string.edit, onEdit)

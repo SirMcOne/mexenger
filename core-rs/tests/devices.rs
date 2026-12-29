@@ -2,49 +2,12 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
 use core_rs::*;
-
-fn blank(name: &str, url: &str, clock: &Arc<AtomicI64>, skew: i64) -> Node {
-    let mut n = Node::empty(clock, skew);
-    n.e = Some(Engine::link(&n.dir.path().join("db"), &[7; 32], name, url, None, n.options()).unwrap());
-    n
-}
-
-async fn link_uri(n: &mut Node) -> String {
-    loop {
-        match n.link_uri().await {
-            Ok(u) => return u,
-            Err(CoreError::Injected) => n.restart(),
-            Err(CoreError::Network) => {}
-            Err(e) => panic!("{e}"),
-        }
-    }
-}
-
-async fn rounds(n: usize, nodes: &mut [&mut Node]) {
-    for _ in 0..n {
-        for x in nodes.iter_mut() {
-            x.sync().await;
-        }
-    }
-}
-
-/// Vincula un dispositivo nuevo a la cuenta de `admin`.
-async fn add_device(admin: &mut Node, name: &str, url: &str) -> Node {
-    let mut n = blank(name, url, &admin.clock.clone(), 0);
-    assert_eq!(n.status().unwrap(), DeviceStatus::Linking);
-    let uri = link_uri(&mut n).await;
-    assert_eq!(admin.inspect_link(&uri).unwrap().name, name);
-    admin.approve_device(&uri).unwrap();
-    rounds(4, &mut [admin, &mut n]).await;
-    assert_eq!(n.status().unwrap(), DeviceStatus::Ready);
-    n
-}
 
 /// Lo que ve el usuario, sin lo que depende del dispositivo.
 fn seen(n: &Node, c: Id32) -> Vec<(Option<String>, bool, bool, Status)> {
@@ -53,8 +16,8 @@ fn seen(n: &Node, c: Id32) -> Vec<(Option<String>, bool, bool, Status)> {
 fn chat(n: &Node, c: Id32) -> Vec<String> {
     seen(n, c).into_iter().map(|m| m.0.unwrap_or("∅".into())).collect()
 }
-fn notices(n: &Node, c: Id32) -> Vec<Notice> {
-    n.view(c).into_iter().filter_map(|m| m.notice).collect()
+fn notices(n: &Node, c: Id32) -> Vec<NoticeKind> {
+    n.view(c).into_iter().filter_map(|m| m.notice).map(|x| x.kind).collect()
 }
 fn unread(n: &Node, c: Id32) -> u32 {
     n.conversations().unwrap().into_iter().find(|x| x.conv_id == c).unwrap().unread
@@ -83,7 +46,7 @@ async fn three_devices_converge() {
     }
     assert!(a.is_admin().unwrap() && !a2.is_admin().unwrap());
     assert!(a2.approve_device("mexenger://d#x").is_err());
-    assert_eq!(notices(&b, c), [Notice::DeviceAdded; 2]);
+    assert_eq!(notices(&b, c), [NoticeKind::DeviceAdded; 2]);
     assert!(chat(&a2, c).is_empty(), "el historial anterior no se comparte");
 
     a.say(c, "desde a");
@@ -193,7 +156,7 @@ async fn revoked_device_is_cut_off() {
     assert!(a3.send_text(c, "x").is_err());
     assert!(a3.create_invite().await.is_err());
     assert!(!a3.conversations().unwrap()[0].usable);
-    assert_eq!(notices(&b, c), [Notice::DeviceAdded, Notice::DeviceAdded, Notice::DeviceRemoved]);
+    assert_eq!(notices(&b, c), [NoticeKind::DeviceAdded, NoticeKind::DeviceAdded, NoticeKind::DeviceRemoved]);
     let want = ["para los tres", "secreto de a", "secreto de b", "secreto de a2"];
     for n in [&a, &a2, &b] {
         let got: Vec<_> = chat(n, c).into_iter().filter(|t| t != "intruso").collect();

@@ -303,8 +303,7 @@ impl Engine {
             let (conv, allowed): (Id32, bool) = t
                 .query_row(
                     "SELECT f.conv_id, k.state = 'accepted' OR m.status <> 'received' FROM media f
-                     JOIN messages m USING (event_id) JOIN conversations v ON v.conv_id = f.conv_id
-                     JOIN contacts k ON k.user_id = v.peer_user WHERE f.event_id = ? AND f.state IN ('remote','ready')",
+                     JOIN messages m USING (event_id) JOIN chats k ON k.conv_id = f.conv_id WHERE f.event_id = ? AND f.state IN ('remote','ready')",
                     [id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -620,7 +619,7 @@ impl Engine {
                 params![now + wait, TRIES, j.id],
             )?;
             if asked.is_none_or(|a| a <= now - DAY) && Group::active(t, &j.conv)?.is_some() {
-                let to = if author == me(t)?.user_id { To::All } else { To::Contact };
+                let to = To::User { user: &author, own: false };
                 self.emit_to(t, &j.conv, events::MEDIA_REQUEST, events::body(&events::MediaRequest { target: j.id }), to)?;
                 t.execute("UPDATE media SET requested_at = ? WHERE event_id = ?", params![now, j.id])?;
             }

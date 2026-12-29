@@ -20,6 +20,8 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
+        // JNA trae más arquitecturas; sin el núcleo, la app fallaría en ellas.
+        ndk.abiFilters += abis
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         for ((field, key) in listOf(
             "PUSH_GATEWAY" to "mx.pushGateway", "FCM_PROJECT" to "mx.fcm.projectId", "FCM_APP" to "mx.fcm.appId",

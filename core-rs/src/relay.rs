@@ -20,6 +20,10 @@ use crate::identity::host_of;
 
 const MAX_RESPONSE: usize = 8 << 20;
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// Los trozos de un adjunto tardan más, pero no pueden quedarse parados.
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(6 * 60);
+/// Velocidad mínima de subida, en bytes por segundo.
+const SLOWEST: u64 = 16 << 10;
 
 pub struct Request {
     pub method: Cow<'static, str>,
@@ -63,7 +67,7 @@ impl HttpTransport {
             .with_no_client_auth();
         reqwest::Client::builder()
             .tls_backend_preconfigured(tls.clone())
-            .timeout(TIMEOUT)
+            .timeout(TOTAL_TIMEOUT)
             .connect_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -76,6 +80,7 @@ impl HttpTransport {
 impl Transport for HttpTransport {
     async fn send(&self, r: Request) -> std::result::Result<Response, NetError> {
         let method = r.method.parse().map_err(|_| NetError)?;
+        let limit = TIMEOUT + Duration::from_secs(r.body.len() as u64 / SLOWEST);
         let mut b = self.0.request(method, &r.url).body(r.body);
         if let Some(t) = &r.bearer {
             b = b.bearer_auth(t);
@@ -83,12 +88,12 @@ impl Transport for HttpTransport {
         for (k, v) in &r.headers {
             b = b.header(&**k, v);
         }
-        let mut resp = b.send().await.map_err(|_| NetError)?;
+        let mut resp = tokio::time::timeout(limit, b.send()).await.map_err(|_| NetError)?.map_err(|_| NetError)?;
         let status = resp.status().as_u16();
         let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
         let headers = resp.headers().iter().filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string()))).collect();
         let mut body = Vec::new();
-        while let Some(c) = resp.chunk().await.map_err(|_| NetError)? {
+        while let Some(c) = tokio::time::timeout(TIMEOUT, resp.chunk()).await.map_err(|_| NetError)?.map_err(|_| NetError)? {
             if body.len() + c.len() > MAX_RESPONSE {
                 return Err(NetError);
             }
@@ -306,6 +311,25 @@ impl Relay {
     ) -> Result<Response> {
         let h = if quiet { vec![("X-Push", "none".to_string())] } else { vec![] };
         self.call("PUT", relay, format!("box/{}/msg/{}", b64(&id.0), b64(&blob.0)), Some(b64(&send.0)), env, h).await
+    }
+
+    /// `mailbox` es el buzón propio al que se carga la cuota.
+    pub async fn put_blob(&self, relay: &str, sess: &str, mailbox: &Id32, id: &Id32, delete: &Id32, data: Vec<u8>) -> Result<()> {
+        let path = format!("blob/{}?box={}", b64(&id.0), b64(&mailbox.0));
+        let h = vec![("X-Delete-Token-Hash", b64(&sha256(&delete.0).0))];
+        ok(self.call("PUT", relay, path, Some(sess.into()), data, h).await?)?;
+        Ok(())
+    }
+
+    /// Nulo si no existe o caducó.
+    pub async fn get_blob(&self, relay: &str, id: &Id32) -> Result<Option<Vec<u8>>> {
+        let r = self.call("GET", relay, format!("blob/{}", b64(&id.0)), None, vec![], vec![]).await?;
+        if r.status == 404 { Ok(None) } else { ok(r).map(|r| Some(r.body)) }
+    }
+
+    pub async fn delete_blob(&self, relay: &str, id: &Id32, delete: &Id32) -> Result<()> {
+        ok(self.call("DELETE", relay, format!("blob/{}", b64(&id.0)), Some(b64(&delete.0)), vec![], vec![]).await?)?;
+        Ok(())
     }
 
     pub async fn create_log(&self, relay: &str, sess: &str, init: Vec<u8>, code: Option<&str>) -> Result<()> {

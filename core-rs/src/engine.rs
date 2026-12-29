@@ -2,7 +2,7 @@
 //! `create_invite` y `run` usan la red, y nunca con una transacción abierta.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +24,10 @@ use crate::relay::{self, Frame, HttpTransport, Relay, Transport};
 
 mod archive;
 mod devices;
+mod media;
 pub use archive::ArchiveStatus;
+pub(crate) use media::chunk_count;
+pub use media::{FileReader, FileState, FileView, NewFile};
 pub use devices::{DeviceInfo, DeviceStatus, LinkRequest};
 use devices::{own_ik, own_list, ready, OwnInfo, Spare};
 
@@ -118,14 +121,17 @@ pub struct Conversation {
     /// Recuperada del archivo: espera a que el contacto se conecte.
     pub rejoining: bool,
     pub last_text: Option<String>,
+    /// Nombre del archivo, si es lo último.
+    pub last_file: Option<String>,
     pub unread: u32,
 }
 #[derive(Clone, Debug)]
 pub struct MessageView {
     pub event_id: Id16,
     pub own: bool,
-    /// Nulo si se eliminó.
+    /// Nulo si es un archivo o si se eliminó.
     pub text: Option<String>,
+    pub file: Option<FileView>,
     pub edited: bool,
     pub status: Status,
     /// Hora local de creación o recepción.
@@ -218,6 +224,10 @@ pub struct Engine {
     /// Una sola pasada del archivo a la vez. No bloquea los mensajes.
     archiving: AsyncMutex<()>,
     archive_kick: Notify,
+    /// Archivos cifrados, junto a la base.
+    media_dir: PathBuf,
+    media_net: AsyncMutex<Relay>,
+    media_kick: Notify,
 }
 
 struct Me {
@@ -350,7 +360,9 @@ impl Engine {
     }
 
     fn build(path: &Path, key: &[u8; 32], o: Options) -> Result<Arc<Self>> {
-        Ok(Arc::new(Self {
+        let mut media_dir = path.as_os_str().to_owned();
+        media_dir.push(".media");
+        let e = Arc::new(Self {
             db: Mutex::new(db::open(path, key)?),
             clock: o.clock,
             fault: o.fault,
@@ -358,10 +370,16 @@ impl Engine {
             changes: broadcast::channel(256).0,
             kick: Notify::new(),
             relay: AsyncMutex::new(Relay::new(o.transport.clone())),
+            media_net: AsyncMutex::new(Relay::new(o.transport.clone())),
+            media_dir: media_dir.into(),
+            media_kick: Notify::new(),
             transport: o.transport,
             archiving: AsyncMutex::new(()),
             archive_kick: Notify::new(),
-        }))
+        });
+        e.adopt_media()?;
+        e.tidy_media()?;
+        Ok(e)
     }
 
     fn now(&self) -> i64 {
@@ -630,7 +648,9 @@ impl Engine {
                         (SELECT count(*) FROM messages m WHERE m.conv_id = v.conv_id AND m.status = 'received'
                             AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.event_id = m.event_id AND r.state = 2)),
                         EXISTS (SELECT 1 FROM routes r WHERE r.user_id = v.peer_user AND r.wanted = 1),
-                        (SELECT max(at) FROM messages m WHERE m.conv_id = v.conv_id) AS last
+                        (SELECT max(at) FROM messages m WHERE m.conv_id = v.conv_id) AS last,
+                        (SELECT (SELECT f.name FROM media f WHERE f.event_id = m.event_id AND f.state <> 'dropped')
+                            FROM messages m WHERE m.conv_id = v.conv_id ORDER BY order_key DESC LIMIT 1)
                  FROM conversations v JOIN contacts k ON k.user_id = v.peer_user
                  ORDER BY last DESC NULLS LAST",
                 [],
@@ -648,6 +668,7 @@ impl Engine {
                         usable,
                         rejoining: !usable && r.get(7)?,
                         last_text: r.get(5)?,
+                        last_file: r.get(9)?,
                         unread: r.get(6)?,
                     })
                 },
@@ -661,18 +682,26 @@ impl Engine {
             let me = me(c)?.user_id;
             rows(
                 c,
-                "SELECT * FROM (SELECT event_id, author_user, text, edited, status, at, order_key, NULL FROM messages
-                     WHERE conv_id = ?1 AND order_key < ?2 ORDER BY order_key DESC LIMIT ?3)
-                 UNION ALL
-                 SELECT * FROM (SELECT notice_id, x'', NULL, 0, 'received', at, order_key, kind FROM notices
-                     WHERE conv_id = ?1 AND order_key < ?2 ORDER BY order_key DESC LIMIT ?3)
-                 ORDER BY 7 DESC LIMIT ?3",
-                params![conv, before.unwrap_or("~"), limit],
+                &format!(
+                    "SELECT q.*, {} FROM (
+                         SELECT * FROM (SELECT event_id, author_user, text, edited, status, at, order_key AS k, NULL FROM messages
+                             WHERE conv_id = ?1 AND order_key < ?2 ORDER BY order_key DESC LIMIT ?3)
+                         UNION ALL
+                         SELECT * FROM (SELECT notice_id, x'', NULL, 0, 'received', at, order_key, kind FROM notices
+                             WHERE conv_id = ?1 AND order_key < ?2 ORDER BY order_key DESC LIMIT ?3)
+                         UNION ALL
+                         SELECT * FROM (SELECT event_id, ?4, NULL, 0, 'pending', at, order_key, NULL FROM media
+                             WHERE conv_id = ?1 AND order_key < ?2 AND state = 'new' ORDER BY order_key DESC LIMIT ?3)
+                     ) q LEFT JOIN media f ON f.event_id = q.event_id ORDER BY q.k DESC LIMIT ?3",
+                    media::VIEW
+                ),
+                params![conv, before.unwrap_or("~"), limit, me],
                 |r| {
                     Ok(MessageView {
                         event_id: r.get(0)?,
                         own: r.get::<_, Vec<u8>>(1)? == me.0,
                         text: r.get(2)?,
+                        file: media::view(r, 8)?,
                         edited: r.get(3)?,
                         status: match &*r.get::<_, String>(4)? {
                             "pending" => Status::Pending,
@@ -701,20 +730,25 @@ impl Engine {
 
     pub fn edit_message(&self, conv: Id32, target: Id16, text: &str) -> Result<()> {
         events::check_text(text)?;
-        self.check_own(&conv, &target)?;
+        self.check_own(&conv, &target, "text IS NOT NULL")?;
         self.publish(conv, events::EDIT, events::body(&events::Edit { target, text: text.into() })).map(drop)
     }
 
     /// Pide borrar también en el otro extremo; no puede garantizarlo.
     pub fn delete_message(&self, conv: Id32, target: Id16) -> Result<()> {
-        self.check_own(&conv, &target)?;
-        self.publish(conv, events::DELETE, events::body(&events::Delete { target })).map(drop)
+        if self.cancel_file(&conv, &target)? {
+            return Ok(());
+        }
+        self.check_own(&conv, &target, "TRUE")?;
+        self.publish(conv, events::DELETE, events::body(&events::Delete { target }))?;
+        self.media_kick.notify_one();
+        Ok(())
     }
 
-    fn check_own(&self, conv: &Id32, id: &Id16) -> Result<()> {
+    fn check_own(&self, conv: &Id32, id: &Id16, and: &str) -> Result<()> {
         let ok = self.read(|c| {
             Ok(c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM messages WHERE event_id = ? AND conv_id = ? AND status <> 'received' AND deleted = 0)",
+                &format!("SELECT EXISTS (SELECT 1 FROM messages WHERE event_id = ? AND conv_id = ? AND status <> 'received' AND deleted = 0 AND {and})"),
                 params![id, conv],
                 |r| r.get(0),
             )?)
@@ -724,19 +758,8 @@ impl Engine {
 
     fn publish(&self, conv: Id32, kind: &str, body: Option<Vec<u8>>) -> Result<Id16> {
         let id = self.tx(|t| {
-            ready(t)?;
-            let state: Option<String> = t
-                .query_row(
-                    "SELECT k.state FROM conversations v JOIN contacts k ON k.user_id = v.peer_user WHERE v.conv_id = ?",
-                    [conv],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match state.as_deref() {
-                Some("accepted") => self.emit(t, &conv, kind, body),
-                Some(_) => Err(CoreError::Invalid("contacto no aceptado")),
-                None => Err(CoreError::NotFound),
-            }
+            can_send(t, &conv)?;
+            self.emit(t, &conv, kind, body)
         })?;
         self.changed(Change::Messages(conv));
         self.kick.notify_one();
@@ -786,6 +809,13 @@ impl Engine {
                 .ok_or(CoreError::Invalid("lo envió otro de tus dispositivos"))?;
             t.execute("UPDATE messages SET status = 'pending', at = ? WHERE event_id = ?", params![self.now(), id])?;
             self.encrypt_and_queue(t, &e, To::All)?;
+            // Sus trozos caducaron con él.
+            t.execute(
+                "UPDATE media SET job = 'up', done = 0, attempts = 0, next_at = ? WHERE event_id = ? AND state = 'ready'
+                 AND delete_token IS NOT NULL",
+                params![self.now(), id],
+            )?;
+            self.media_kick.notify_one();
             Ok(conv)
         })?;
         self.changed(Change::Messages(conv));
@@ -799,6 +829,10 @@ impl Engine {
     }
 
     fn emit_to(&self, t: &Connection, conv: &Id32, kind: &str, body: Option<Vec<u8>>, to: To) -> Result<Id16> {
+        self.emit_as(t, conv, events::new_event_id(self.now()), kind, body, to)
+    }
+
+    fn emit_as(&self, t: &Connection, conv: &Id32, event_id: Id16, kind: &str, body: Option<Vec<u8>>, to: To) -> Result<Id16> {
         let (me, now) = (me(t)?, self.now());
         let durable = !events::is_ephemeral(kind);
         let device_seq = if durable {
@@ -812,7 +846,7 @@ impl Engine {
         };
         let e = Event {
             v: 1,
-            event_id: events::new_event_id(now),
+            event_id,
             conv_id: *conv,
             author_user: me.user_id,
             author_device: me.device_id,
@@ -860,8 +894,8 @@ impl Engine {
                 continue;
             }
             // Los dispositivos propios no se despiertan por lo que escribimos.
-            let is_text = e.kind == events::TEXT && !own;
-            enqueue(t, &decode(&addr)?, env::MLS, ct.clone(), is_text.then_some(&e.event_id), !is_text, self.now())?;
+            let shown = events::is_shown(&e.kind) && !own;
+            enqueue(t, &decode(&addr)?, env::MLS, ct.clone(), shown.then_some(&e.event_id), !shown, self.now())?;
         }
         Ok(())
     }
@@ -954,7 +988,17 @@ impl Engine {
     }
 
     async fn session(&self, net: &mut Relay, relay: &str) -> Result<String> {
-        let keys = self.mailbox_keys(relay)?;
+        self.session_with(net, relay, None).await
+    }
+
+    /// `also` es un buzón que debe quedar cubierto aunque haya muchos.
+    async fn session_with(&self, net: &mut Relay, relay: &str, also: Option<Id32>) -> Result<String> {
+        let mut keys = self.mailbox_keys(relay)?;
+        if let Some(id) = also.filter(|a| keys.iter().all(|k| k.0 != *a)) {
+            let k = self.read(|c| Ok(c.query_row("SELECT bk_priv FROM own_mailboxes WHERE mailbox_id = ?", [id], |r| r.get::<_, Id32>(0))?))?;
+            keys.pop();
+            keys.push((id, SigningKey::from_bytes(&k.0)));
+        }
         if keys.is_empty() {
             return Err(CoreError::NotFound);
         }
@@ -1565,6 +1609,8 @@ impl Engine {
             match &*e.kind {
                 events::RECEIPT => self.on_receipt(t, &e, &decode(body)?)?,
                 events::RESEND => self.on_resend(t, g, &e, decode(body)?)?,
+                events::MEDIA_REQUEST if own || state == Some("accepted") => self.on_media_request(t, &e, &decode(body)?)?,
+                events::MEDIA_REQUEST => {}
                 _ => {
                     let from = i64::try_from(decode::<events::SeqBase>(body)?.from).map_err(|_| CoreError::Invalid("evento"))?;
                     t.execute(
@@ -1594,24 +1640,61 @@ impl Engine {
                 params![encode(&a), key, g.id, e.author_device],
             )?;
         }
-        if e.kind != events::TEXT {
+        if e.kind == events::DELETE && new {
+            self.media_kick.notify_one();
+        }
+        if !events::is_shown(&e.kind) {
             return Ok(None);
         }
+        let accepted = state == Some("accepted");
         if new {
-            // Acuses que se adelantaron a este mensaje.
-            let sql = "DELETE FROM early_receipts WHERE event_id = ? AND conv_id = ? RETURNING device_id, user_id, state";
-            let early = rows(t, sql, params![e.event_id, g.conv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            for (device, user, state) in early {
-                self.apply_receipt(t, &g.conv, &e.event_id, &device, &user, state)?;
-            }
+            self.on_shown(t, &g.conv, &e.event_id, own || accepted)?;
         }
         if own {
             return Ok(None); // Lo escribimos nosotros en otro dispositivo.
         }
-        if state == Some("accepted") {
+        if accepted {
             queue_receipt(t, &g.conv, &e.event_id, 1)?;
         }
         Ok(new.then_some(IncomingMessage { conv_id: g.conv, event_id: e.event_id }))
+    }
+
+    /// Un mensaje acaba de entrar en la vista.
+    fn on_shown(&self, t: &Connection, conv: &Id32, id: &Id16, trusted: bool) -> Result<()> {
+        if trusted {
+            self.auto_download(t, id)?;
+        }
+        // Acuses que se adelantaron a este mensaje.
+        let sql = "DELETE FROM early_receipts WHERE event_id = ? AND conv_id = ? RETURNING device_id, user_id, state";
+        let early = rows(t, sql, params![id, conv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        for (device, user, state) in early {
+            self.apply_receipt(t, conv, id, &device, &user, state)?;
+        }
+        Ok(())
+    }
+
+    /// Muestra los archivos recibidos por una versión que no los conocía.
+    fn adopt_media(&self) -> Result<()> {
+        let sql = "SELECT e.event_id, e.conv_id, e.author_user = (SELECT user_id FROM local_device), k.state = 'accepted'
+                   FROM events e JOIN conversations v USING (conv_id) JOIN contacts k ON k.user_id = v.peer_user
+                   WHERE e.type = 'message.media' AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.event_id = e.event_id)";
+        let find = |c: &Connection| rows(c, sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)));
+        let found: Vec<(Id16, Id32, bool, bool)> = self.read(find)?;
+        if found.is_empty() {
+            return Ok(());
+        }
+        self.tx(|t| {
+            for (id, conv, own, accepted) in &found {
+                if !events::adopt(t, id, *own)? {
+                    continue; // Mal formado: sigue sin mostrarse.
+                }
+                self.on_shown(t, conv, id, *own || *accepted)?;
+                if !own && *accepted {
+                    queue_receipt(t, conv, id, 1)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn on_receipt(&self, t: &Connection, e: &Event, r: &events::Receipt) -> Result<()> {
@@ -1853,6 +1936,7 @@ impl Engine {
         tokio::select! {
             r = self.run_messages(on_sync) => r,
             r = self.run_archive() => r,
+            r = self.run_files() => r,
         }
     }
 
@@ -1965,6 +2049,17 @@ fn is_soft(e: &CoreError) -> bool {
 }
 
 // ---- Operaciones dentro de una transacción ----
+
+/// Exige un contacto aceptado y que este dispositivo siga en la cuenta.
+fn can_send(c: &Connection, conv: &Id32) -> Result<()> {
+    ready(c)?;
+    let sql = "SELECT k.state = 'accepted' FROM conversations v JOIN contacts k ON k.user_id = v.peer_user WHERE v.conv_id = ?";
+    match c.query_row(sql, [conv], |r| r.get(0)).optional()? {
+        Some(true) => Ok(()),
+        Some(false) => Err(CoreError::Invalid("contacto no aceptado")),
+        None => Err(CoreError::NotFound),
+    }
+}
 
 fn contact_key(c: &Connection, conv: &Id32) -> Result<Id32> {
     c.query_row(

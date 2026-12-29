@@ -106,10 +106,10 @@ Un cierre en cualquier punto se recupera al arrancar. Un reenvío duplicado se d
 
 ### 4.5 Enviar un adjunto
 
-1. Cifrar el archivo por trozos con una clave aleatoria y subirlos a `/v1/blob` del relay propio.
-2. Enviar un evento `message.media` con URL, clave, tamaño y hash.
-3. El receptor descarga, verifica y guarda localmente; si usa BYOS, lo archiva en el suyo.
-4. Si el blob caducó, el receptor pide reenvío con `media.request`.
+1. Cifrar el archivo por trozos con una clave aleatoria, guardarlo así en el dispositivo y subirlo a `/v1/blob` del relay propio. Una subida cortada continúa por el trozo siguiente.
+2. Con todos los trozos subidos, enviar un evento `message.media` con URL, clave, tamaño y hash.
+3. El receptor descarga, verifica y guarda localmente; si usa BYOS, lo archiva en el suyo. Hasta 10 MiB se descarga solo, y únicamente de contactos aceptados.
+4. Si el blob caducó, el receptor lo busca en su archivo y, si no está, pide al autor que vuelva a subirlo con `media.request`.
 
 ### 4.6 Añadir un dispositivo propio
 
@@ -142,10 +142,11 @@ Son valores iniciales y deben medirse. Los de MLS y relay son configurables.
 | Parámetro | Valor |
 |---|---|
 | Sobre máximo | 256 KiB, padding incluido |
-| TTL de mensaje / blob | 14 días |
+| TTL de mensaje / blob | 14 / 15 días |
 | TTL de entrada del log de commits | 30 días |
 | Caducidad de buzón o log sin uso del propietario | 180 días |
 | Adjunto máximo / trozo | 100 MiB / 4 MiB |
+| Descarga automática | Hasta 10 MiB |
 | Dispositivos por usuario | 5 |
 | Hojas MLS por grupo | 100 |
 | Epochs pasados conservados | 5 |
@@ -161,7 +162,7 @@ El límite de 100 hojas existe porque cada mensaje se sube una vez por dispositi
 | 1 | `core-rs` + relay + CLI, chat 1-a-1 | Ver pruebas §7 |
 | 2 | Android con push | Entrega con la app en segundo plano y en Doze |
 | 3 | Multi-dispositivo; Desktop con interfaz gráfica pendiente (hoy, `mx`) | Alta, revocación y convergencia de 3 dispositivos |
-| 4 | BYOS (disco, S3, WebDAV); adjuntos pendientes | Recuperación completa desde frase + BYOS |
+| 4 | BYOS (disco, S3, WebDAV) y adjuntos | Recuperación completa desde frase + BYOS |
 | 5 | Grupos | Commits concurrentes sin bifurcación |
 | 6 | `iroh`, Google Drive, Valkey, iOS | Según demanda |
 

@@ -185,10 +185,10 @@ func (s *Server) listen(w http.ResponseWriter, r *http.Request) error {
 	defer s.wg.Done()
 
 	ip := s.ip(r)
-	if !s.lim.acquireWS(ip) {
+	if !s.lim.ws.acquire(ip) {
 		return errRateLimited
 	}
-	defer s.lim.releaseWS(ip)
+	defer s.lim.ws.release(ip)
 
 	c, err := websocket.Accept(w, r, nil)
 	if err != nil {

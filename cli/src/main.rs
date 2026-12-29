@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use core_rs::{
-    Change, ContactState, CoreError, DeviceInfo, DeviceStatus, Engine, Id16, Id32, MessageView, Notice, Options, Profile, Status,
+    Change, ContactState, CoreError, DeviceInfo, DeviceStatus, Engine, FileState, FileView, Id16, Id32, MessageView, NewFile, Notice, Options, Profile, Status,
     Storage,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -78,6 +78,16 @@ enum Cmd {
     Block { chat: String },
     /// Envía un mensaje
     Send { chat: String, text: String },
+    /// Envía un archivo tal cual, con sus metadatos
+    SendFile { chat: String, path: PathBuf },
+    /// Guarda un archivo recibido; lo descarga si hace falta
+    Save {
+        chat: String,
+        message: String,
+        /// Carpeta o archivo de destino. No sobrescribe
+        #[arg(default_value = ".")]
+        to: PathBuf,
+    },
     /// Muestra los últimos mensajes y los marca como leídos
     Read {
         chat: String,
@@ -208,12 +218,67 @@ fn line(peer: &str, m: &MessageView) -> String {
         Status::Received => "",
     };
     let edited = if m.edited { " (editado)" } else { "" };
-    let text = m.text.as_deref().map_or("[eliminado]".into(), clean);
+    let text = match (&m.text, &m.file) {
+        (Some(t), _) => clean(t),
+        (_, Some(f)) => file_line(f),
+        _ => "[eliminado]".into(),
+    };
     format!("{}  {}: {text}{edited}{mark}", m.event_id, clean(who))
 }
 
+fn file_line(f: &FileView) -> String {
+    let state = match f.state {
+        FileState::Uploading => format!("subiendo, {} %", f.progress),
+        FileState::Remote => "sin descargar".into(),
+        FileState::Downloading => format!("descargando, {} %", f.progress),
+        FileState::Requested => "pedido de nuevo a quien lo envió".into(),
+        FileState::Missing => "no disponible".into(),
+        FileState::Ready => "descargado".into(),
+    };
+    format!("[archivo: {}, {} KiB, {state}]", clean(&f.name), f.size.div_ceil(1024))
+}
+
+/// Tipo según la extensión. Solo orienta a quien lo recibe.
+fn mime(p: &Path) -> &'static str {
+    match p.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "txt" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn save(e: &Engine, id: Id16, to: &Path) -> Res {
+    if matches!(e.open_file(id), Err(CoreError::NotFound)) {
+        e.download_file(id)?;
+        sync(e).await?;
+    }
+    let (mut r, f) = match e.open_file(id) {
+        Err(CoreError::NotFound) => return Err("aún no se pudo descargar: vuelve a intentarlo más tarde".into()),
+        r => r?,
+    };
+    let to = if to.is_dir() { to.join(&f.name) } else { to.to_owned() };
+    let mut out = std::fs::File::create_new(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let mut at = 0;
+    loop {
+        let b = r.read_at(at, 1 << 20)?;
+        if b.is_empty() {
+            break;
+        }
+        out.write_all(&b)?;
+        at += b.len() as u64;
+    }
+    println!("{}", to.display());
+    Ok(())
+}
+
 async fn sync(e: &Engine) -> Res {
-    let s = e.sync_once().await?;
+    let mut s = e.sync_once().await?;
+    if e.transfer_files().await? {
+        s = e.sync_once().await?;
+    }
     if s.incomplete {
         eprintln!("sincronización incompleta; en cola: {}", s.queued);
     }
@@ -273,6 +338,7 @@ fn backup_status(e: &Engine) -> Res {
         println!("Recuperación sin terminar");
     }
     println!("Mensajes sin guardar: {}", s.pending);
+    println!("Archivos sin guardar: {}", s.pending_files);
     if s.missing > 0 {
         println!("Partes de la copia que faltan o están dañadas: {}", s.missing);
     }
@@ -395,6 +461,20 @@ async fn run() -> Res {
         Cmd::Send { chat, text } => {
             e.send_text(find(&e, &chat)?, &text)?;
             sync(&e).await?;
+        }
+        Cmd::SendFile { chat, path } => {
+            let c = find(&e, &chat)?;
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("archivo").into();
+            let f = std::fs::File::open(&path)?;
+            let id = e.send_file(c, f, NewFile { name, mime: mime(&path).into(), thumbnail: None })?;
+            sync(&e).await?;
+            if let Some(m) = e.messages(c, None, 20)?.iter().find(|m| m.event_id == id) {
+                println!("{}", line("", m));
+            }
+        }
+        Cmd::Save { chat, message, to } => {
+            find(&e, &chat)?;
+            save(&e, Id16::from_hex(&message)?, &to).await?;
         }
         Cmd::Read { chat, n } => {
             sync(&e).await?;

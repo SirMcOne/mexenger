@@ -2,7 +2,7 @@
 
 Los términos DEBE y NO DEBE son normativos.
 
-**Estado:** `core-rs` implementa el chat 1-a-1 con hasta 5 dispositivos por usuario y el archivo BYOS (§8). Pendiente: reserva en el relay (§3.3), grupos, reinicio de grupo (§4.3) y adjuntos (§7).
+**Estado:** `core-rs` implementa el chat 1-a-1 con hasta 5 dispositivos por usuario, los adjuntos (§7) y el archivo BYOS (§8). Pendiente: reserva en el relay (§3.3), grupos, reinicio de grupo (§4.3) y mostrar un aviso ante un evento desconocido (§1): hoy solo se guarda.
 
 ## 1. Convenciones
 
@@ -216,7 +216,7 @@ Un HLC más de 5 minutos por delante del reloj local no hace avanzar el reloj pr
 | `self.archive` | Solo en `self_sync`. Claves de archivo (unión) y lugar (gana la marca de tiempo mayor) |
 | `self.device`, `self.kp` | Solo en `self_sync`: nombre del dispositivo y KeyPackages reservados |
 
-Un evento que llega antes que su objetivo se guarda y se aplica después. Al procesar un borrado se vacía el contenido del mensaje y sus ediciones, y se elimina el adjunto local. Es una petición a clientes honestos, no una garantía.
+Un evento que llega antes que su objetivo se guarda y se aplica después. Al procesar un borrado se vacía el contenido del mensaje y sus ediciones, y se eliminan el adjunto local, su copia en el archivo propio y, si lo subió ese dispositivo, sus trozos en el relay. Es una petición a clientes honestos, no una garantía.
 
 ### 6.4 Entrega y reenvío
 
@@ -229,18 +229,23 @@ Un evento que llega antes que su objetivo se guarda y se aplica después. Al pro
 
 ## 7. Adjuntos
 
-- Clave aleatoria de 32 bytes por archivo. Cada trozo usa nonce aleatorio de 24 bytes y AAD `("mx/media/v1", file_id, índice, total)`.
-- El evento incluye `{file_id, chunks[], key, size, sha256, mime, name, thumbnail}`. La miniatura ocupa como máximo 16 KiB.
+- Clave aleatoria de 32 bytes por archivo. Cada trozo de 4 MiB usa nonce aleatorio de 24 bytes, que va delante, y AAD `("mx/media/v1", file_id, índice, último)`. `último` es un booleano: detecta un archivo cortado sin conocer el tamaño al empezar.
+- El mismo texto cifrado sirve en el relay, en el dispositivo y en el archivo BYOS.
+- El evento incluye `{file_id, chunks[], key, size, sha256, mime, name, thumbnail, relay_url}`. Se envía cuando el relay tiene todos los trozos. La miniatura es JPEG y ocupa como máximo 16 KiB.
 - El último trozo se rellena hasta 64 KiB o múltiplo; el tamaño real va dentro del evento.
 - El receptor verifica trozos, total y hash antes de mostrar el archivo. `mime` y `name` no son confiables: se sanean y no se abre nada automáticamente.
-- Se eliminan metadatos EXIF por defecto.
+- Se descarga solo lo que ocupa hasta 10 MiB y viene de un contacto aceptado o de un dispositivo propio. Lo demás espera a que el usuario lo pida. Descargar revela la IP al relay del autor.
+- Si un trozo ya no está, el receptor prueba en su archivo y envía `media.request` `{target}`, como máximo una vez al día. Tras 16 intentos fallidos se marca como no disponible.
+- Responde el dispositivo que envió el archivo o, si ya no está en la `DeviceList`, cualquier otro del mismo usuario. Sube los mismos trozos con los mismos identificadores, como máximo una vez por hora.
+- Al enviar como foto, la app vuelve a codificar la imagen, sin EXIF ni nombre original. Enviado como archivo va sin cambios, y la app lo avisa.
 
 ## 8. Archivo BYOS
 
 ```text
 mexenger/v1/{archive_id}/
 ├── keys/{ak_id}                     # Clave de archivo sellada a RK_pub
-└── log/{tag}/{seq:016}.seg          # Segmentos de un dispositivo, inmutables
+├── log/{tag}/{seq:016}.seg          # Segmentos de un dispositivo, inmutables
+└── media/{etiqueta}/{índice:04}     # Trozos de un adjunto, ya cifrados
 ```
 
 `archive_id` y `tag` son hashes de `RK_pub` y, el segundo, del `device_id`. Ni el proveedor ni los contactos conocen `RK_pub`; los dispositivos propios sí, y así encuentran las carpetas de los demás.
@@ -252,6 +257,8 @@ mexenger/v1/{archive_id}/
 - eventos `message.*`, con su hora de recepción y si se entregaron o leyeron;
 - los contactos a los que se refieren esos eventos, con su `DeviceList` y sus buzones: cada segmento se entiende por sí solo;
 - los demás segmentos vigentes de la carpeta y la `DeviceList` propia.
+
+**Adjuntos.** `etiqueta` es un hash de `RK_pub` y `event_id`, igual en todos los dispositivos propios: el primero que lo sube evita que lo repitan los demás. La clave está en el evento archivado. Tras recuperar, cada archivo se descarga cuando se pide.
 
 **Nunca** se archivan estado MLS, `IK`, `DK` ni claves de buzón.
 
@@ -289,6 +296,7 @@ Tras leer, el dispositivo emite una `DeviceList` posterior a la archivada y env�
 
 - Los buzones consultados en una misma sesión o desde una misma IP pertenecen probablemente al mismo dispositivo. Separarlos limita spam y correlación entre contactos, **no** oculta esto al relay.
 - Quienes leen un mismo `log_id` participan probablemente en la misma conversación. Es el precio de ordenar commits.
+- De un adjunto, el relay conoce el tamaño aproximado, la hora, el buzón a cuya cuota se carga y las IP de quien lo sube y de quien lo descarga. Eso relaciona a ambos.
 - Depósitos simultáneos de una IP en varios buzones sugieren un grupo.
 
 Mitigaciones: autohospedar, usar relays distintos, VPN o Tor. No se ofrece anonimato de red.

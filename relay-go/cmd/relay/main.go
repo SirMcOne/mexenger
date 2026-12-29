@@ -40,6 +40,7 @@ func run(args []string) error {
 	gateways := fs.String("push-gateways", "", "pasarelas de avisos admitidas, separadas por comas")
 	unified := fs.Bool("unifiedpush", true, "admite destinos UnifiedPush públicos")
 	noLimits := fs.Bool("insecure-no-limits", false, "desactiva los límites de frecuencia; solo para pruebas")
+	blobGiB := fs.Uint64("blob-gib", 20, "espacio máximo para adjuntos, en GiB; 0 los desactiva")
 	proxies := fs.String("trusted-proxies", "", "prefijos CIDR separados por comas")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -60,7 +61,7 @@ func run(args []string) error {
 	if *noLimits {
 		const n = 1 << 30
 		cfg.Limits = api.Limits{RequestsPerMinIP: n, AuthPerMinIP: n, DepositsPerMinIP: n, DepositsPerMinBox: n,
-			CreatesPerDayIP: n, KeyPackagesPerHour: n, WebSocketsPerIP: n}
+			CreatesPerDayIP: n, KeyPackagesPerHour: n, WebSocketsPerIP: n, BlobsPerMinIP: n, UploadsPerIP: n}
 	}
 	for _, p := range strings.Split(*proxies, ",") {
 		if p = strings.TrimSpace(p); p == "" {
@@ -89,7 +90,9 @@ func run(args []string) error {
 	if err := os.MkdirAll(*data, 0o700); err != nil {
 		return err
 	}
-	st, err := store.OpenPebble(*data, store.DefaultOptions())
+	opt := store.DefaultOptions()
+	opt.MaxBlobTotal = *blobGiB << 30
+	st, err := store.OpenPebble(*data, opt)
 	if err != nil {
 		return err
 	}

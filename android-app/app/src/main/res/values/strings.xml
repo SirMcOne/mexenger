@@ -66,6 +66,31 @@
     <string name="delete_note">Se pedirá borrarlo también en el otro teléfono. No es posible garantizarlo.</string>
     <string name="copy">Copiar</string>
     <string name="resend">Reenviar</string>
+    <string name="attach">Adjuntar</string>
+    <string name="attach_photo">Foto</string>
+    <string name="attach_file">Archivo</string>
+    <string name="send_photo">¿Enviar esta foto?</string>
+    <string name="send_photo_note">Se envía sin ubicación, fecha ni otros datos ocultos.</string>
+    <string name="send_file">¿Enviar este archivo?</string>
+    <string name="send_file_note">Se envía tal cual. Puede contener datos ocultos, como la ubicación de una foto.</string>
+    <string name="file_too_big">El máximo es de 100 MB.</string>
+    <string name="file_uploading">subiendo</string>
+    <string name="file_downloading">descargando</string>
+    <string name="file_stalled">no se puede ahora; se reintentará</string>
+    <string name="file_remote">sin descargar</string>
+    <string name="file_requested">caducó; se pidió de nuevo</string>
+    <string name="file_missing">no disponible</string>
+    <string name="file_download">Descargar</string>
+    <string name="file_view">Ver</string>
+    <string name="file_open">Abrir con…</string>
+    <string name="file_open_title">¿Abrir en otra aplicación?</string>
+    <string name="file_open_text">Podrá leer este archivo. Ábrelo solo si esperabas recibirlo.</string>
+    <string name="file_save">Guardar en…</string>
+    <string name="file_save_done">Guardado sin cifrar</string>
+    <string name="file_share">Compartir</string>
+    <string name="file_no_app">No hay ninguna aplicación que pueda hacerlo.</string>
+    <string name="image_of">Imagen: %s</string>
+    <string name="image_failed">No se puede mostrar esta imagen.</string>
     <string name="block">Bloquear</string>
     <string name="block_note">Dejarás de recibir sus mensajes. No se le avisará.</string>
     <string name="unblock">Desbloquear</string>
@@ -127,7 +152,7 @@
     <string name="error_storage">Copia de seguridad: %s.</string>
     <string name="rejoining">Esperando a que %s se conecte para seguir la conversación en este dispositivo.</string>
     <string name="backup">Copia de seguridad</string>
-    <string name="backup_text">Guarda tus contactos y mensajes en un almacenamiento tuyo, cifrados antes de salir de este teléfono. Se recuperan con tu frase de 24 palabras y sirven a todos tus dispositivos.</string>
+    <string name="backup_text">Guarda tus contactos, mensajes y archivos en un almacenamiento tuyo, cifrados antes de salir de este teléfono. Se recuperan con tu frase de 24 palabras y sirven a todos tus dispositivos.</string>
     <string name="backup_recover">Indica dónde guardabas la copia de seguridad para recuperar tus contactos y mensajes. Si no tenías ninguna, vuelve atrás.</string>
     <string name="backup_webdav">WebDAV</string>
     <string name="backup_webdav_note">Nextcloud, ownCloud y la mayoría de los NAS</string>
@@ -158,6 +183,11 @@
         <item quantity="one">Falta por guardar %d mensaje.</item>
         <item quantity="many">Faltan por guardar %d mensajes.</item>
         <item quantity="other">Faltan por guardar %d mensajes.</item>
+    </plurals>
+    <plurals name="backup_files">
+        <item quantity="one">Falta por guardar %d archivo.</item>
+        <item quantity="many">Faltan por guardar %d archivos.</item>
+        <item quantity="other">Faltan por guardar %d archivos.</item>
     </plurals>
     <plurals name="backup_missing">
         <item quantity="one">Falta o está dañada %d parte de la copia. Algunos mensajes no se han podido recuperar.</item>

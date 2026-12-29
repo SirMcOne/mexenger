@@ -46,7 +46,7 @@ func start(t testing.TB, edit func(*Config)) *env {
 		t.Fatal(err)
 	}
 	const n = 1_000_000
-	cfg := Config{Host: testHost, Now: e.now, Limits: Limits{n, n, n, n, n, n, 50}}
+	cfg := Config{Host: testHost, Now: e.now, Limits: Limits{n, n, n, n, n, n, 50, n, 2}}
 	if edit != nil {
 		edit(&cfg)
 	}
@@ -607,4 +607,84 @@ func FuzzFrame(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestBlobs(t *testing.T) {
+	e := start(t, nil)
+	m, other := newMailbox(), newMailbox()
+	sess := e.login(m)
+	e.create(sess, m)
+	id, del, data := random(32), random(32), random(100_000)
+	h := sha256.Sum256(del)
+	path := "/v1/blob/" + wire.Encode(id)
+	put := path + "?box=" + m.id.String()
+	hdr := []string{"X-Delete-Token-Hash", wire.Encode(h[:])}
+
+	e.expect(401, "PUT", put, "", data, hdr...)
+	e.expect(400, "PUT", path, sess, data, hdr...)
+	e.expect(400, "PUT", put, sess, data)
+	e.expect(400, "PUT", put, sess, nil, hdr...)
+	e.expect(403, "PUT", path+"?box="+other.id.String(), sess, data, hdr...)
+	e.expect(413, "PUT", put, sess, make([]byte, MaxBlob+1), hdr...)
+	e.expect(404, "GET", path, "", nil)
+	e.expect(201, "PUT", put, sess, data, hdr...)
+	e.expect(200, "PUT", put, sess, data, hdr...)
+	e.expect(409, "PUT", put, sess, data[1:], hdr...)
+
+	if got := e.expect(200, "GET", path, "", nil); !bytes.Equal(got, data) {
+		t.Fatal("contenido distinto")
+	}
+	if got := e.expect(206, "GET", path, "", nil, "Range", "bytes=10-19"); !bytes.Equal(got, data[10:20]) {
+		t.Fatal("rango incorrecto")
+	}
+	e.expect(404, "DELETE", path, wire.Encode(random(32)), nil)
+	e.expect(204, "DELETE", path, wire.Encode(del), nil)
+	e.expect(404, "GET", path, "", nil)
+}
+
+func TestBlobUploadsPerIP(t *testing.T) {
+	e := start(t, nil)
+	m := newMailbox()
+	sess := e.login(m)
+	e.create(sess, m)
+	del := wire.Encode(random(32))
+	// Dos subidas a medias ocupan todo el cupo de esta IP.
+	var held []*io.PipeWriter
+	done := make(chan int, 2)
+	for range 2 {
+		pr, pw := io.Pipe()
+		held = append(held, pw)
+		r, _ := http.NewRequest("PUT", e.url+"/v1/blob/"+wire.Encode(random(32))+"?box="+m.id.String(), pr)
+		r.Header.Set("Authorization", "Bearer "+sess)
+		r.Header.Set("X-Delete-Token-Hash", del)
+		go func() {
+			resp, err := http.DefaultClient.Do(r)
+			if err != nil {
+				done <- 0
+				return
+			}
+			resp.Body.Close()
+			done <- resp.StatusCode
+		}()
+		pw.Write([]byte("x"))
+	}
+	put := func() int {
+		c, _ := e.do("PUT", "/v1/blob/"+wire.Encode(random(32))+"?box="+m.id.String(), sess, []byte("y"), "X-Delete-Token-Hash", del)
+		return c
+	}
+	for i := 0; put() != 429; i++ {
+		if i > 200 {
+			t.Fatal("el límite no se aplica")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for _, w := range held {
+		w.Close()
+		if c := <-done; c != 201 {
+			t.Fatal(c)
+		}
+	}
+	if c := put(); c != 201 {
+		t.Fatal("el cupo no se libera", c)
+	}
 }

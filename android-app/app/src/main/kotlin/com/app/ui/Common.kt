@@ -90,6 +90,10 @@ class Actions(private val scope: CoroutineScope, private val res: Resources, val
             }
         }
 
+    fun say(text: String) {
+        scope.launch { snackbar.showSnackbar(text) }
+    }
+
     private fun fail(e: Exception) {
         val text = when (e) {
             is MxException.Network -> res.getString(R.string.error_network)
@@ -98,7 +102,7 @@ class Actions(private val scope: CoroutineScope, private val res: Resources, val
             is MxException.Relay -> res.getString(R.string.error_access)
             else -> res.getString(R.string.error_other)
         }
-        scope.launch { snackbar.showSnackbar(text) }
+        say(text)
     }
 }
 

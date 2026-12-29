@@ -76,20 +76,98 @@ pub struct Conversation {
     /// Recuperada: espera a que el contacto se conecte.
     pub rejoining: bool,
     pub last_text: Option<String>,
+    /// Nombre del archivo, si es lo último.
+    pub last_file: Option<String>,
     pub unread: u32,
 }
 #[derive(uniffi::Record)]
 pub struct Message {
     pub event_id: String,
     pub own: bool,
-    /// Nulo si se eliminó.
+    /// Nulo si es un archivo o si se eliminó.
     pub text: Option<String>,
+    pub file: Option<FileInfo>,
     pub edited: bool,
     pub status: Status,
     pub at: i64,
     pub cursor: String,
     /// Aviso del sistema en lugar de un mensaje.
     pub notice: Option<Notice>,
+}
+#[derive(uniffi::Enum)]
+pub enum FileState {
+    Uploading,
+    /// Sin descargar.
+    Remote,
+    Downloading,
+    /// Se pidió de nuevo a su autor.
+    Requested,
+    /// No se encontró. Se puede volver a intentar.
+    Missing,
+    Ready,
+}
+/// `name` y `mime` los eligió el autor: no tienen por qué ser ciertos.
+#[derive(uniffi::Record)]
+pub struct FileInfo {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    /// JPEG.
+    pub thumbnail: Option<Vec<u8>>,
+    pub state: FileState,
+    /// De 0 a 100.
+    pub progress: u8,
+    /// Falló varias veces; se sigue intentando.
+    pub stalled: bool,
+}
+impl From<core_rs::FileView> for FileInfo {
+    fn from(f: core_rs::FileView) -> Self {
+        Self {
+            name: f.name,
+            mime: f.mime,
+            size: f.size,
+            thumbnail: f.thumbnail,
+            state: match f.state {
+                core_rs::FileState::Uploading => FileState::Uploading,
+                core_rs::FileState::Remote => FileState::Remote,
+                core_rs::FileState::Downloading => FileState::Downloading,
+                core_rs::FileState::Requested => FileState::Requested,
+                core_rs::FileState::Missing => FileState::Missing,
+                core_rs::FileState::Ready => FileState::Ready,
+            },
+            progress: f.progress,
+            stalled: f.stalled,
+        }
+    }
+}
+/// Contenido que se va a enviar.
+#[uniffi::export(with_foreign)]
+pub trait FileSource: Send + Sync {
+    /// Hasta `max` bytes; vacío al final y nulo si falla la lectura.
+    fn read(&self, max: u32) -> Option<Vec<u8>>;
+}
+struct Source(Arc<dyn FileSource>, Vec<u8>, usize);
+impl std::io::Read for Source {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        if self.2 == self.1.len() {
+            self.1 = self.0.read(256 << 10).ok_or_else(|| std::io::Error::other("lectura"))?;
+            self.2 = 0;
+        }
+        let n = b.len().min(self.1.len() - self.2);
+        b[..n].copy_from_slice(&self.1[self.2..self.2 + n]);
+        self.2 += n;
+        Ok(n)
+    }
+}
+/// Contenido descifrado de un archivo, por partes.
+#[derive(uniffi::Object)]
+pub struct FileReader(std::sync::Mutex<core_rs::FileReader>);
+#[uniffi::export]
+impl FileReader {
+    /// Hasta `max` bytes desde `offset`. Vacío al final; puede dar menos.
+    pub fn read_at(&self, offset: u64, max: u32) -> Result<Vec<u8>> {
+        Ok(self.0.lock().unwrap_or_else(|p| p.into_inner()).read_at(offset, max as usize)?)
+    }
 }
 /// Cambio en los dispositivos del contacto.
 #[derive(uniffi::Enum)]
@@ -152,6 +230,7 @@ pub struct ArchiveStatus {
     pub location: Option<String>,
     pub last_upload_at: Option<i64>,
     pub pending: u32,
+    pub pending_files: u32,
     /// Aún no terminó de leer lo que había guardado.
     pub restoring: bool,
     /// Partes que faltan o no se pueden leer.
@@ -292,6 +371,7 @@ impl Core {
             usable: c.usable,
             rejoining: c.rejoining,
             last_text: c.last_text,
+            last_file: c.last_file,
             unread: c.unread,
         })
         .collect())
@@ -303,6 +383,7 @@ impl Core {
             event_id: m.event_id.to_string(),
             own: m.own,
             text: m.text,
+            file: m.file.map(Into::into),
             edited: m.edited,
             status: match m.status {
                 core_rs::Status::Pending => Status::Pending,
@@ -323,6 +404,26 @@ impl Core {
     }
     pub fn send_text(&self, conv_id: String, text: String) -> Result<String> {
         Ok(self.0.send_text(id32(&conv_id)?, &text)?.to_string())
+    }
+    /// Lee y cifra `source` entero antes de volver. Quien llama quita antes los
+    /// metadatos de la imagen y de la miniatura.
+    pub fn send_file(
+        &self, conv_id: String, source: Arc<dyn FileSource>, name: String, mime: String, thumbnail: Option<Vec<u8>>,
+    ) -> Result<String> {
+        let info = core_rs::NewFile { name, mime, thumbnail };
+        Ok(self.0.send_file(id32(&conv_id)?, Source(source, vec![], 0), info)?.to_string())
+    }
+    /// Descarga lo que no se descargó solo, o vuelve a buscarlo.
+    pub fn download_file(&self, event_id: String) -> Result<()> {
+        Ok(self.0.download_file(id16(&event_id)?)?)
+    }
+    /// `NotFound` si aún no está completo en este dispositivo.
+    pub fn open_file(&self, event_id: String) -> Result<Arc<FileReader>> {
+        Ok(Arc::new(FileReader(std::sync::Mutex::new(self.0.open_file(id16(&event_id)?)?.0))))
+    }
+    /// Datos de un archivo que ya está completo.
+    pub fn file_info(&self, event_id: String) -> Result<FileInfo> {
+        Ok(self.0.open_file(id16(&event_id)?)?.1.into())
     }
     pub fn edit_message(&self, conv_id: String, event_id: String, text: String) -> Result<()> {
         Ok(self.0.edit_message(id32(&conv_id)?, id16(&event_id)?, &text)?)
@@ -349,6 +450,7 @@ impl Core {
             location: s.storage.map(|s| s.1),
             last_upload_at: s.last_upload_at,
             pending: s.pending,
+            pending_files: s.pending_files,
             restoring: s.restoring,
             missing: s.missing,
             error: s.error,
@@ -379,6 +481,11 @@ impl Core {
     }
     pub async fn sync_once(&self) -> Result<SyncSummary> {
         Ok(self.0.sync_once().await?.into())
+    }
+    /// Sube y descarga archivos. Llamar tras `sync_once` en segundo plano;
+    /// `run` ya lo hace. Si devuelve verdadero, falta otro `sync_once`.
+    pub async fn transfer_files(&self) -> Result<bool> {
+        Ok(self.0.transfer_files().await?)
     }
     /// Comprueba el lugar y activa la copia. `PhraseNeeded` si ya hay una de
     /// esta identidad: con la frase, se recupera.

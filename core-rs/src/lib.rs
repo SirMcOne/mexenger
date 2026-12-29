@@ -14,8 +14,8 @@ mod storage;
 
 pub use codec::{Id16, Id32};
 pub use engine::{
-    ArchiveStatus, Change, ContactState, Conversation, DeviceInfo, DeviceStatus, Engine, IncomingMessage, LinkRequest, MessageView,
-    Notice, Options, Profile, PushTarget, Status, SyncSummary, TxPoint,
+    ArchiveStatus, Change, ContactState, Conversation, DeviceInfo, DeviceStatus, Engine, FileReader, FileState, FileView, IncomingMessage, LinkRequest, MessageView,
+    NewFile, Notice, Options, Profile, PushTarget, Status, SyncSummary, TxPoint,
 };
 pub use error::{CoreError, Result};
 

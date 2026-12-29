@@ -110,6 +110,10 @@ func (s *Server) Handler() http.Handler {
 	h("PUT /v1/box/{id}/msg/{blob}", s.deposit)
 	h("POST /v1/box/{id}/kp/take", s.takeKeyPackage)
 
+	h("PUT /v1/blob/{id}", s.putBlob)
+	h("GET /v1/blob/{id}", s.getBlob)
+	h("DELETE /v1/blob/{id}", s.deleteBlob)
+
 	h("POST /v1/log", s.createLog)
 	h("GET /v1/log/{id}", s.readLog)
 	h("PUT /v1/log/{id}/{epoch}", s.appendLog)
@@ -265,7 +269,7 @@ func (s *Server) checkAccessCode(r *http.Request) error {
 func (s *Server) info(w http.ResponseWriter, _ *http.Request) error {
 	writeJSON(w, 200, map[string]any{
 		"version": Version, "name": s.cfg.Name, "relay_host": s.cfg.Host,
-		"max_envelope": MaxEnvelope, "access_code_required": s.cfg.AccessCode != "",
+		"max_envelope": MaxEnvelope, "max_blob": MaxBlob, "access_code_required": s.cfg.AccessCode != "",
 		"push_gateways": append([]string{}, s.cfg.PushGateways...), "unified_push": s.cfg.UnifiedPush,
 	})
 	return nil

@@ -7,12 +7,14 @@ use crate::codec::{decode, encode, random, Id16, Id32};
 use crate::error::{CoreError, Result};
 
 pub const TEXT: &str = "message.text";
+pub const MEDIA: &str = "message.media";
 pub const EDIT: &str = "message.edit";
 pub const DELETE: &str = "message.delete";
 pub const ADDRESS: &str = "address.update";
 pub const RECEIPT: &str = "receipt";
 pub const RESEND: &str = "message.resend";
 pub const SEQ_BASE: &str = "seq.base";
+pub const MEDIA_REQUEST: &str = "media.request";
 // Solo entre dispositivos propios.
 pub const SELF_CONTACTS: &str = "self.contacts";
 pub const SELF_DEVICE: &str = "self.device";
@@ -20,6 +22,8 @@ pub const SELF_KP: &str = "self.kp";
 pub const SELF_ARCHIVE: &str = "self.archive";
 
 pub const MAX_TEXT: usize = 32 << 10;
+pub const MAX_FILE: u64 = 100 << 20;
+const MAX_THUMBNAIL: usize = 16 << 10;
 const MAX_DRIFT_MS: u64 = 5 * 60 * 1000;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -42,6 +46,40 @@ pub struct Event {
 #[derive(Serialize, Deserialize)]
 pub struct Text {
     pub text: String,
+}
+/// Un archivo cifrado por trozos (02 §7).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Media {
+    pub file_id: Id16,
+    pub key: Id32,
+    pub size: u64,
+    pub sha256: Id32,
+    pub name: String,
+    pub mime: String,
+    #[serde(with = "serde_bytes")]
+    pub thumbnail: Option<Vec<u8>>,
+    pub relay_url: String,
+    /// Identificador de cada trozo en el relay.
+    pub chunks: Vec<Id32>,
+}
+impl Media {
+    fn check(&self) -> Result<()> {
+        if self.size > MAX_FILE
+            || self.chunks.len() as u64 != crate::engine::chunk_count(self.size)
+            || self.name.len() > 1024
+            || self.mime.len() > 255
+            || self.relay_url.len() > 256
+            || self.thumbnail.as_ref().is_some_and(|t| t.len() > MAX_THUMBNAIL)
+        {
+            return Err(CoreError::Invalid("archivo"));
+        }
+        Ok(())
+    }
+}
+/// Pide que vuelva a subirse un archivo que ya no está en el relay.
+#[derive(Serialize, Deserialize)]
+pub struct MediaRequest {
+    pub target: Id16,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Edit {
@@ -70,7 +108,47 @@ pub struct SeqBase {
 }
 
 pub fn is_ephemeral(kind: &str) -> bool {
-    matches!(kind, RECEIPT | RESEND | SEQ_BASE)
+    matches!(kind, RECEIPT | RESEND | SEQ_BASE | MEDIA_REQUEST)
+}
+/// Los que se ven como un mensaje.
+pub fn is_shown(kind: &str) -> bool {
+    matches!(kind, TEXT | MEDIA)
+}
+
+/// Solo JPEG: la miniatura se muestra sin que nadie la pida.
+pub fn is_thumbnail(b: &[u8]) -> bool {
+    b.len() <= MAX_THUMBNAIL && b.starts_with(&[0xff, 0xd8, 0xff])
+}
+
+/// Nombre que puede mostrarse y guardarse en cualquier sistema.
+pub fn clean_name(s: &str) -> String {
+    let hidden = |c: char| matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    let s: String = s
+        .chars()
+        .filter(|c| !c.is_control() && !hidden(*c))
+        .map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    let s = s.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    // Al acortar se conserva la extensión.
+    let (stem, ext) = match s.rfind('.') {
+        Some(i) if s.len() - i <= 16 => s.split_at(i),
+        _ => (s, ""),
+    };
+    let mut end = stem.len().min(120);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let s = format!("{}{ext}", stem[..end].trim_end());
+    if s.is_empty() { "archivo".into() } else { s }
+}
+
+pub fn clean_mime(s: &str) -> String {
+    let s = s.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let part = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b));
+    match s.split_once('/') {
+        Some((a, b)) if s.len() <= 100 && part(a) && part(b) => s,
+        _ => "application/octet-stream".into(),
+    }
 }
 
 /// UUIDv7.
@@ -149,9 +227,16 @@ pub fn ingest(c: &Connection, e: &Event, by: Author, now_ms: i64) -> Result<Inge
     if seq_taken {
         return Err(CoreError::Invalid("secuencia repetida"));
     }
+    let mut media = None;
     let target = match (&*e.kind, &e.body) {
         (TEXT, Some(b)) => {
             check_text(&decode::<Text>(b)?.text)?;
+            None
+        }
+        (MEDIA, Some(b)) => {
+            let m: Media = decode(b)?;
+            m.check()?;
+            media = Some(m);
             None
         }
         (EDIT, Some(b)) => {
@@ -186,19 +271,16 @@ pub fn ingest(c: &Connection, e: &Event, by: Author, now_ms: i64) -> Result<Inge
             order_key(e), e.kind, target, e.body, now_ms
         ],
     )?;
-    if e.kind == TEXT {
-        c.execute(
-            "INSERT INTO messages (event_id, conv_id, author_user, order_key, status, at) VALUES (?,?,?,?,?,?)",
-            params![
-                e.event_id, e.conv_id, e.author_user, order_key(e),
-                match by {
-                    Author::ThisDevice => "pending",
-                    Author::Sibling | Author::Archived { own: true, .. } => "sent",
-                    Author::Peer | Author::Archived { .. } => "received",
-                },
-                now_ms
-            ],
-        )?;
+    if is_shown(&e.kind) {
+        let status = match by {
+            Author::ThisDevice => "pending",
+            Author::Sibling | Author::Archived { own: true, .. } => "sent",
+            Author::Peer | Author::Archived { .. } => "received",
+        };
+        show(c, &e.event_id, status)?;
+        if let Some(m) = media {
+            put_media(c, &e.event_id, m)?;
+        }
         project(c, &e.event_id)?;
     } else if let Some(t) = target {
         project(c, &t)?;
@@ -213,17 +295,65 @@ pub fn check_text(t: &str) -> Result<()> {
     Ok(())
 }
 
+fn show(c: &Connection, id: &Id16, status: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO messages (event_id, conv_id, author_user, order_key, status, at)
+         SELECT event_id, conv_id, author_user, order_key, ?, received_at FROM events WHERE event_id = ?",
+        params![status, id],
+    )?;
+    Ok(())
+}
+
+/// Lleva a la vista un archivo guardado como evento desconocido.
+pub fn adopt(c: &Connection, id: &Id16, own: bool) -> Result<bool> {
+    let body: Option<Vec<u8>> = c.query_row("SELECT body FROM events WHERE event_id = ?", [id], |r| r.get(0))?;
+    let Some(Ok(m)) = body.map(|b| decode::<Media>(&b)) else { return Ok(false) };
+    if m.check().is_err() {
+        return Ok(false);
+    }
+    show(c, id, if own { "sent" } else { "received" })?;
+    put_media(c, id, m)?;
+    project(c, id)?;
+    Ok(true)
+}
+
+fn put_media(c: &Connection, id: &Id16, m: Media) -> Result<()> {
+    let ids: Vec<u8> = m.chunks.iter().flat_map(|i| i.0).collect();
+    // Ya existe si lo envía este dispositivo.
+    c.execute(
+        "INSERT INTO media (event_id, conv_id, state, order_key, at, file_id, key, size, sha256, name, mime, thumbnail, relay_url, chunks)
+         SELECT event_id, conv_id, 'remote', '', received_at, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 FROM events WHERE event_id = ?1
+         ON CONFLICT DO NOTHING",
+        params![
+            id, m.file_id, m.key, m.size as i64, m.sha256, clean_name(&m.name), clean_mime(&m.mime),
+            m.thumbnail.filter(|t| is_thumbnail(t)), m.relay_url, ids
+        ],
+    )?;
+    Ok(())
+}
+
+/// Olvida la clave y lo que describe el archivo, y encarga retirar las copias.
+pub fn drop_media(c: &Connection, id: &Id16) -> Result<()> {
+    c.execute(
+        "UPDATE media SET state = 'dropped', job = 'drop', attempts = 0, next_at = 0, missing = 0, key = zeroblob(32),
+             sha256 = zeroblob(32), size = 0, name = '', mime = '', thumbnail = NULL
+         WHERE event_id = ? AND state <> 'dropped'",
+        [id],
+    )?;
+    Ok(())
+}
+
 /// Recalcula un mensaje desde los eventos. El resultado no depende del orden
 /// de llegada. Si el mensaje aún no llegó, no hace nada.
 fn project(c: &Connection, id: &Id16) -> Result<()> {
-    let base: Option<(Id32, Id32, Option<Vec<u8>>)> = c
+    let base: Option<(Id32, Id32, Option<Vec<u8>>, bool)> = c
         .query_row(
-            "SELECT author_user, conv_id, body FROM events WHERE event_id = ? AND type = ?",
-            params![id, TEXT],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            "SELECT author_user, conv_id, body, type = ?2 FROM events WHERE event_id = ?1 AND type IN (?2, ?3)",
+            params![id, MEDIA, TEXT],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((author, conv, body)) = base else { return Ok(()) };
+    let Some((author, conv, body, is_media)) = base else { return Ok(()) };
     let changes = "FROM events WHERE target_id = ? AND author_user = ? AND conv_id = ? AND type = ?";
     let deleted = body.is_none()
         || c.query_row(&format!("SELECT EXISTS (SELECT 1 {changes})"), params![id, author, conv, DELETE], |r| {
@@ -236,7 +366,13 @@ fn project(c: &Connection, id: &Id16) -> Result<()> {
             params![id, author, conv, EDIT],
         )?;
         c.execute("UPDATE messages SET text = NULL, edited = 0, deleted = 1 WHERE event_id = ?", [id])?;
+        if is_media {
+            drop_media(c, id)?;
+        }
         return Ok(());
+    }
+    if is_media {
+        return Ok(()); // No admite ediciones.
     }
     let edit: Option<Vec<u8>> = c
         .query_row(
@@ -374,6 +510,26 @@ mod tests {
         }
         for p in permutations(&[t, del(2, 1)]) {
             assert_eq!(result(&p).0.as_deref(), Some("original"), "solo borra el autor");
+        }
+    }
+
+    #[test]
+    fn hostile_names() {
+        for (raw, want) in [
+            ("../../etc/passwd", "_.._etc_passwd"),
+            ("foto\u{202e}gpj.exe", "fotogpj.exe"),
+            (" .oculto\n", "oculto"),
+            ("a:b?.txt", "a_b_.txt"),
+            ("\u{200b}..", "archivo"),
+            ("", "archivo"),
+        ] {
+            assert_eq!(clean_name(raw), want, "{raw:?}");
+        }
+        let long = clean_name(&format!("{}.pdf", "ñ".repeat(500)));
+        assert!(long.ends_with("ñ.pdf") && long.len() <= 140);
+        assert_eq!(clean_mime("Image/JPEG; q=1"), "image/jpeg");
+        for bad in ["", "text", "a/b/c", "a/\nb", "/x"] {
+            assert_eq!(clean_mime(bad), "application/octet-stream");
         }
     }
 

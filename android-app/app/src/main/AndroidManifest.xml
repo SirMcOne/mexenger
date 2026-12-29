@@ -51,6 +51,13 @@
             </intent-filter>
         </service>
 
+        <!-- Presta un archivo a la app que elija el usuario. -->
+        <provider
+            android:name=".data.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <!-- Firebase se inicia a mano, y solo si está configurado. -->
         <provider
             android:name="com.google.firebase.provider.FirebaseInitProvider"

@@ -1,17 +1,25 @@
 package com.app
 
+import android.app.Activity
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
+import android.net.Uri
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -19,17 +27,21 @@ import androidx.compose.ui.test.performTextInput
 import androidx.startup.InitializationProvider
 import com.app.core.Core
 import com.app.core.DeviceStatus
+import com.app.core.FileSource
+import com.app.core.FileState
 import com.app.core.createCore
 import com.app.core.generatePhrase
 import com.app.core.Notice
 import com.app.core.Storage
 import com.app.core.linkCore
 import com.app.data.DbKey
+import com.app.data.FileProvider
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -69,7 +81,9 @@ class AppTest {
     private val app get() = ui.activity.application as App
 
     private fun wait(text: String) = ui.awaitText(text)
-    private fun tap(text: String) = ui.tap(text)
+    private fun tap(text: String, inDialog: Boolean = false) {
+        if (inDialog) ui.onNode(hasText(text) and hasAnyAncestor(isDialog())).performClick() else ui.tap(text)
+    }
     private fun shot(name: String) {
         ui.waitForIdle()
         val f = File(System.getProperty("mx.shots"), "$name.png").apply { parentFile!!.mkdirs() }
@@ -308,6 +322,120 @@ class AppTest {
         wait("Sin avisos")
         shot("5-ajustes")
         bruno.close()
+    }
+
+    /** Una foto y un archivo, en los dos sentidos. */
+    @Test
+    fun sendsAndReceivesFiles() {
+        ui.createIdentity(relay.url)
+        val core = app.session.core.value!!
+        val bruno = core("Bruno")
+        val conv = bruno.acceptInvite(runBlocking { core.createInvite() })
+        until(bruno) { core.conversations().isNotEmpty() }
+        core.acceptContact(conv)
+        until(bruno) { bruno.conversations().single().usable }
+        tap("Bruno")
+
+        // Una foto con datos ocultos y girada solo mediante ellos.
+        val exif = "Exif\u0000\u0000UBICACION-SECRETA".toByteArray()
+        val jpeg = picture(800, 500)
+        val photo = File(relay.dir, "IMG_1234.jpg").apply {
+            writeBytes(jpeg.copyOf(2) + byteArrayOf(-1, 0xE1.toByte(), 0, (exif.size + 2).toByte()) + exif + jpeg.copyOfRange(2, jpeg.size))
+        }
+        choose("Foto", photo)
+        wait("¿Enviar esta foto?")
+        tap("Enviar", inDialog = true)
+        until(bruno) { runBlocking { bruno.transferFiles() }; bruno.messages(conv, null, 9u).firstOrNull()?.file?.state == FileState.READY }
+        val got = bruno.messages(conv, null, 9u).first()
+        val bytes = bruno.openFile(got.eventId).use { it.readAt(0uL, 1u shl 20) }
+        assertFalse("SECRETA" in String(bytes, Charsets.ISO_8859_1), "la foto conserva sus metadatos")
+        assertFalse("IMG_1234" in got.file!!.name)
+        assertEquals(800, BitmapFactory.decodeByteArray(bytes, 0, bytes.size).width)
+        assertTrue(got.file!!.thumbnail!!.size <= 16384)
+
+        // Un archivo va sin cambios.
+        val doc = File(relay.dir, "acta.pdf").apply { writeBytes(ByteArray(70_000) { it.toByte() }) }
+        choose("Archivo", doc)
+        wait("Se envía tal cual")
+        tap("Enviar", inDialog = true)
+        until(bruno) { runBlocking { bruno.transferFiles() }; bruno.messages(conv, null, 9u).firstOrNull()?.file?.let { it.size.toInt() == 70_000 && it.state == FileState.READY } == true }
+        val pdf = bruno.messages(conv, null, 9u).first()
+        assertContentEquals(doc.readBytes(), bruno.openFile(pdf.eventId).use { it.readAt(0uL, 1u shl 20) })
+
+        // Lo recibido se ve, y se comparte sin dejar una copia en claro.
+        send(bruno, conv, "playa.jpg", "image/jpeg", jpeg, thumbnail = picture(160, 100))
+        ui.waitUntil(WAIT) { ui.onAllNodesWithContentDescription("Imagen: playa.jpg").fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(WAIT) { core.messages(conv, null, 1u).single().file?.state == FileState.READY }
+        shot("14-archivos")
+        ui.onNodeWithContentDescription("Imagen: playa.jpg").performClick()
+        ui.waitUntil(WAIT) { ui.onAllNodesWithContentDescription("Imagen: playa.jpg").fetchSemanticsNodes().size == 2 }
+        tap("Volver", inDialog = true)
+        val id = core.messages(conv, null, 1u).single().eventId
+        val uri = FileProvider.uri(app, id, "playa.jpg")
+        assertEquals("image/jpeg", app.contentResolver.getType(uri))
+        app.contentResolver.query(uri, null, null, null, null)!!.use {
+            it.moveToFirst()
+            assertEquals("playa.jpg" to jpeg.size.toLong(), it.getString(0) to it.getLong(1))
+        }
+        val reader = FileProvider.Reader(core.openFile(id), jpeg.size.toLong())
+        val part = ByteArray(1000)
+        assertEquals(1000, reader.onRead(500, 1000, part))
+        assertContentEquals(jpeg.copyOfRange(500, 1500), part)
+        assertEquals(10, reader.onRead(jpeg.size - 10L, 1000, part))
+        reader.onRelease()
+
+        // Lo grande espera a que se pida.
+        send(bruno, conv, "vídeo.mp4", "video/mp4", ByteArray(11 shl 20), thumbnail = null)
+        wait("sin descargar")
+        ui.onNodeWithText("sin descargar", substring = true).performClick()
+        ui.waitUntil(WAIT) { core.messages(conv, null, 1u).single().file?.state == FileState.READY }
+
+        // Y se puede guardar fuera.
+        val copy = File(relay.dir, "copia.mp4")
+        ui.onNodeWithText("vídeo.mp4").performClick()
+        ui.onNodeWithText("Guardar en…").performClick()
+        answer(copy)
+        wait("Guardado sin cifrar")
+        assertEquals(11L shl 20, copy.length())
+        tap("Volver")
+        wait("📎 vídeo.mp4")
+        bruno.close()
+    }
+
+    private fun picture(w: Int, h: Int): ByteArray {
+        val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val sky = LinearGradient(0f, 0f, 0f, h.toFloat(), 0xFF3A7BD5.toInt(), 0xFFFFD29D.toInt(), Shader.TileMode.CLAMP)
+        Canvas(b).apply {
+            drawPaint(Paint().apply { shader = sky })
+            drawCircle(w * .7f, h * .55f, h * .12f, Paint().apply { color = 0xFFFFF3C4.toInt() })
+            drawRect(0f, h * .75f, w.toFloat(), h.toFloat(), Paint().apply { color = 0xFF1F5C57.toInt() })
+        }
+        return ByteArrayOutputStream().also { b.compress(Bitmap.CompressFormat.JPEG, 80, it) }.toByteArray()
+    }
+
+    private fun send(from: Core, conv: String, name: String, mime: String, data: ByteArray, thumbnail: ByteArray?) {
+        val input = data.inputStream()
+        from.sendFile(conv, object : FileSource {
+            override fun read(max: UInt) = input.readNBytes(max.toInt())
+        }, name, mime, thumbnail)
+        runBlocking { from.transferFiles(); from.syncOnce() }
+    }
+
+    private fun choose(what: String, f: File) {
+        ui.onNodeWithContentDescription("Adjuntar").performClick()
+        tap(what)
+        answer(f)
+    }
+
+    /** Responde como lo haría el selector de Android. */
+    private fun answer(f: File) {
+        ui.waitForIdle()
+        val shadow = shadowOf(ui.activity)
+        ui.runOnUiThread {
+            // Antes pudo pedirse el permiso de notificaciones.
+            val asked = generateSequence { shadow.nextStartedActivityForResult }.last { "PERMISSIONS" !in it.intent.action.orEmpty() }
+            shadow.receiveResult(asked.intent, Activity.RESULT_OK, Intent().setData(Uri.fromFile(f)))
+        }
     }
 
     @Test

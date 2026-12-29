@@ -45,6 +45,22 @@ mx --db alicia.db chats && mx --db alicia.db accept Bruno
 
 Y en dos terminales, `mx --db alicia.db chat Bruno` y `mx --db bruno.db chat Alicia`.
 
+## Enviar archivos
+
+Hasta 100 MiB, cifrados antes de salir del equipo:
+
+```bash
+mx --db alicia.db send-file Bruno foto.jpg
+```
+
+`mx --db bruno.db read Alicia` muestra el identificador del mensaje, y con él se guarda el archivo:
+
+```bash
+mx --db bruno.db save Alicia <mensaje>
+```
+
+`mx` envía el archivo sin cambios, con sus metadatos. La app Android los quita de las fotos.
+
 ## Añadir otro dispositivo
 
 `link` muestra un código y espera. Usa el mismo relay que el dispositivo principal:
@@ -63,7 +79,7 @@ mx --db alicia.db approve "<código>"
 
 ## Copia de seguridad
 
-Guarda contactos y mensajes, cifrados, en una carpeta, un servicio compatible con S3 o un WebDAV como Nextcloud:
+Guarda contactos, mensajes y archivos, cifrados, en una carpeta, un servicio compatible con S3 o un WebDAV como Nextcloud:
 
 ```bash
 mx --db alicia.db backup webdav https://nube.example/remote.php/dav/files/alicia/mexenger --user alicia

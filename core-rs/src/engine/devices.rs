@@ -492,6 +492,7 @@ impl Engine {
         }
         drop_spares(t, rows(t, "SELECT kp_ref FROM spare_kps", [], |r| r.get(0))?)?;
         self.forget_archive(t)?;
+        media::stop_media(t)?;
         self.changed(Change::Conversations);
         Ok(())
     }
@@ -814,6 +815,7 @@ impl Engine {
             }
             "blocked" => {
                 t.execute("DELETE FROM pending_receipts WHERE conv_id = ?", [conv])?;
+                t.execute("UPDATE media SET job = NULL WHERE conv_id = ? AND job = 'down'", [conv])?;
             }
             _ => {}
         }

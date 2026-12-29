@@ -160,7 +160,7 @@ class Session(context: Context, private val scope: CoroutineScope) {
     /** Aparta una base ilegible, sin borrarla, para poder empezar otra. */
     suspend fun setAside() = withContext(Dispatchers.IO) {
         val suffix = ".old-" + System.currentTimeMillis()
-        for (s in listOf("-wal", "-shm", "")) {
+        for (s in listOf(".media", "-wal", "-shm", "")) {
             val f = File(db.path + s)
             if (f.exists() && !f.renameTo(File(db.path + suffix + s))) throw IOException("no se pudo apartar la base")
         }

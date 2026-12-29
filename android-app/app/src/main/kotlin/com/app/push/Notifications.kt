@@ -16,6 +16,7 @@ import com.app.R
 import com.app.core.ContactState
 import com.app.core.Core
 import com.app.core.Incoming
+import com.app.data.preview
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -48,7 +49,7 @@ class Notifications(private val context: Context) {
             val text = when {
                 // Lo que escribe un desconocido solo se ve al abrir la solicitud.
                 request -> context.getString(R.string.new_request)
-                n == 1 -> c.lastText ?: continue
+                n == 1 -> c.preview ?: continue
                 else -> context.resources.getQuantityString(R.plurals.new_messages, n, n)
             }
             val hidden = builder().setContentText(context.getString(R.string.new_message)).build()

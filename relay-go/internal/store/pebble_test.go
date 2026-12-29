@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -298,5 +299,120 @@ func TestAppendLogIsExclusive(t *testing.T) {
 	wg.Wait()
 	if wins != 1 {
 		t.Fatalf("%d commits aceptados en el mismo epoch", wins)
+	}
+}
+
+func blobFiles(t *testing.T, dir string) (n int) {
+	t.Helper()
+	must(t, filepath.WalkDir(filepath.Join(dir, "blobs"), func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			n++
+		}
+		return err
+	}))
+	return
+}
+
+func TestBlobs(t *testing.T) {
+	c, dir, opt := &clock{t: time.Now()}, t.TempDir(), DefaultOptions()
+	opt.Now, opt.MaxBlobBytes, opt.MaxBlobTotal = c.now, 10, 15
+	p, err := OpenPebble(dir, opt)
+	must(t, err)
+	other := wire.ID{7}
+	for _, b := range []wire.ID{box, other} {
+		_, err := p.PutBox(b, tok)
+		must(t, err)
+	}
+	put := func(b wire.ID, n byte, data string) (bool, error) {
+		return p.PutBlob(b, wire.ID{n}, wire.Hash{5}, []byte(data))
+	}
+	read := func(n byte) string {
+		f, err := p.OpenBlob(wire.ID{n})
+		must(t, err)
+		defer f.Close()
+		b, err := io.ReadAll(f)
+		must(t, err)
+		return string(b)
+	}
+	if ok, err := put(box, 1, "12345678"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := put(box, 1, "12345678"); ok || err != nil {
+		t.Fatal("un reintento idéntico debe ser inocuo", ok, err)
+	}
+	_, err = put(box, 1, "otro")
+	want(t, err, ErrConflict)
+	_, err = put(box, 2, "abc")
+	want(t, err, ErrFull) // Cuota del buzón.
+	_, err = put(other, 2, "12345678")
+	want(t, err, ErrFull) // Cuota total.
+	_, err = put(wire.ID{99}, 2, "x")
+	want(t, err, ErrNotFound)
+	if n := blobFiles(t, dir); n != 1 || read(1) != "12345678" {
+		t.Fatal("sobran archivos", n)
+	}
+	want(t, p.DeleteBlob(wire.ID{1}, wire.Hash{6}), ErrNotFound)
+	must(t, p.DeleteBlob(wire.ID{1}, wire.Hash{5}))
+	_, err = p.OpenBlob(wire.ID{1})
+	want(t, err, ErrNotFound)
+
+	// Subirlo otra vez renueva el plazo; sin eso, caduca y libera la cuota.
+	_, err = put(box, 3, "1234567890")
+	must(t, err)
+	_, err = put(other, 4, "12345")
+	must(t, err)
+	c.add(10 * day)
+	_, err = put(box, 3, "1234567890")
+	must(t, err)
+	c.add(6 * day)
+	_, err = p.OpenBlob(wire.ID{4})
+	want(t, err, ErrNotFound)
+	_, err = p.Sweep(context.Background())
+	must(t, err)
+	if read(3) != "1234567890" || blobFiles(t, dir) != 1 || p.blobBytes != 10 {
+		t.Fatal("la caducidad no cuadra", blobFiles(t, dir), p.blobBytes)
+	}
+
+	// Un arranque recuenta y elimina los restos de un cierre brusco.
+	must(t, os.WriteFile(filepath.Join(dir, "blobs", "00", "tmp-1"), []byte("x"), 0o600))
+	must(t, os.WriteFile(p.blobPath(wire.ID{8}), []byte("x"), 0o600))
+	must(t, p.Close())
+	p2, err := OpenPebble(dir, p.opt)
+	must(t, err)
+	defer p2.Close()
+	if blobFiles(t, dir) != 1 || p2.blobBytes != 10 {
+		t.Fatal("restos tras arrancar", blobFiles(t, dir), p2.blobBytes)
+	}
+	// Borrar el buzón no deja la cuenta descuadrada.
+	must(t, p2.DeleteBox(box))
+	_, err = p2.PutBox(box, tok)
+	must(t, err)
+	must(t, p2.DeleteBlob(wire.ID{3}, wire.Hash{5}))
+	r, err := p2.box(box)
+	must(t, err)
+	if r.Blobs != 0 || p2.blobBytes != 0 {
+		t.Fatal("contadores descuadrados", r.Blobs, p2.blobBytes)
+	}
+}
+
+func TestBlobQuotaIsAtomic(t *testing.T) {
+	p, _, dir := open(t, func(o *Options) { o.MaxBlobBytes = 100 })
+	_, err := p.PutBox(box, tok)
+	must(t, err)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok := 0
+	for i := range 40 {
+		wg.Go(func() {
+			if made, err := p.PutBlob(box, wire.ID{byte(i)}, wire.Hash{}, make([]byte, 10)); made && err == nil {
+				mu.Lock()
+				ok++
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if ok != 10 || blobFiles(t, dir) != 10 || p.blobBytes != 100 {
+		t.Fatal(ok, blobFiles(t, dir), p.blobBytes)
 	}
 }

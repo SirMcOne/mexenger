@@ -61,7 +61,10 @@ private fun Active(core: Core, s: ArchiveStatus, actions: Actions, change: () ->
         Text(stringResource(R.string.backup_last, at))
     }
     val n = s.pending.toInt()
-    Text(if (n == 0) stringResource(R.string.backup_done) else pluralStringResource(R.plurals.backup_pending, n, n))
+    val files = s.pendingFiles.toInt()
+    if (n == 0 && files == 0) Text(stringResource(R.string.backup_done))
+    if (n > 0) Text(pluralStringResource(R.plurals.backup_pending, n, n))
+    if (files > 0) Text(pluralStringResource(R.plurals.backup_files, files, files))
     Text(stringResource(R.string.backup_note), style = MaterialTheme.typography.bodySmall)
     HorizontalDivider()
     Wide(R.string.backup_now, !actions.busy) { actions.run { core.archiveNow() } }

@@ -45,6 +45,7 @@ import com.app.core.ContactState
 import com.app.core.Conversation
 import com.app.core.Core
 import com.app.data.conversationsFlow
+import com.app.data.preview
 import com.app.labelOf
 import com.app.push.Push
 import kotlinx.coroutines.Dispatchers
@@ -132,7 +133,7 @@ private fun Chats(chats: List<Conversation>?, revoked: Boolean, open: (String) -
 private fun Conversation.summary() = when (contact) {
     ContactState.REQUESTED -> stringResource(R.string.request)
     ContactState.BLOCKED -> stringResource(R.string.blocked)
-    ContactState.ACCEPTED -> lastText.orEmpty()
+    ContactState.ACCEPTED -> preview.orEmpty()
 }
 
 @Composable

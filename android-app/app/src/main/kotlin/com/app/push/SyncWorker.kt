@@ -32,6 +32,15 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             null
         }
         if (summary != null) app.notifications.show(core, summary.incoming)
+        val moved = try {
+            withTimeoutOrNull(FILES_TIMEOUT) {
+                // Un archivo recién subido aún tiene que anunciarse.
+                if (core.transferFiles()) app.notifications.show(core, core.syncOnce().incoming)
+                true
+            }
+        } catch (_: MxException) {
+            null
+        }
         try {
             // Después de avisar: puede tardar, y lo que falte sigue otro día.
             withTimeoutOrNull(TIMEOUT) { core.archiveIfDue() }
@@ -39,7 +48,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             // Se reintenta en la próxima pasada.
         }
         return when {
-            summary?.incomplete == false -> Result.success()
+            summary?.incomplete == false && moved != null -> Result.success()
             runAttemptCount < 5 -> Result.retry()
             else -> Result.success() // Sigue la tarea periódica.
         }
@@ -50,6 +59,8 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
 
     companion object {
         private const val TIMEOUT = 60_000L
+        /** Android concede 10 minutos en total. */
+        private const val FILES_TIMEOUT = 5 * 60_000L
         private val online = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
 
         /** Un aviso nuevo sustituye al trabajo que estuviera en espera. */

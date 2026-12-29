@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("002_push.sql"),
     include_str!("003_devices.sql"),
     include_str!("004_archive.sql"),
+    include_str!("005_media.sql"),
 ];
 
 pub struct Db {

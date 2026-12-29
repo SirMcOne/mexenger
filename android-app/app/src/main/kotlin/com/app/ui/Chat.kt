@@ -1,6 +1,10 @@
 package com.app.ui
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -40,6 +44,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -52,10 +57,13 @@ import com.app.R
 import com.app.core.ContactState
 import com.app.core.Conversation
 import com.app.core.Core
+import com.app.core.FileState
 import com.app.core.Message
 import com.app.core.Notice
 import com.app.core.Status
+import com.app.data.export
 import com.app.data.messagesFlow
+import java.io.IOException
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.launch
@@ -63,6 +71,7 @@ import kotlinx.coroutines.launch
 private const val PAGE = 50
 
 private enum class Dialog { VERIFY, BLOCK }
+private enum class FileAction { DOWNLOAD, VIEW, OPEN, SAVE, SHARE }
 
 @Composable
 fun Chat(app: App, core: Core, conv: Conversation, revoked: Boolean, back: () -> Unit) {
@@ -74,6 +83,25 @@ fun Chat(app: App, core: Core, conv: Conversation, revoked: Boolean, back: () ->
     var editing by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<String?>(null) }
     var dialog by remember { mutableStateOf<Dialog?>(null) }
+    var viewing by remember { mutableStateOf<Message?>(null) }
+    var opening by remember { mutableStateOf<Message?>(null) }
+    var saving by rememberSaveable(id) { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val saved = stringResource(R.string.file_save_done)
+    val noApp = stringResource(R.string.file_no_app)
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val target = saving
+        saving = null
+        if (uri != null && target != null) actions.run({ actions.say(saved) }) {
+            val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException()
+            out.use { core.export(target, it) }
+        }
+    }
+    fun external(f: () -> Unit) = try {
+        f()
+    } catch (_: ActivityNotFoundException) {
+        actions.say(noApp)
+    }
     val accepted = conv.contact == ContactState.ACCEPTED
 
     var shown by remember { mutableStateOf(false) }
@@ -116,7 +144,7 @@ fun Chat(app: App, core: Core, conv: Conversation, revoked: Boolean, back: () ->
                     TextButton({ actions.run { core.acceptContact(id) } }) { Text(stringResource(R.string.unblock)) }
                 conv.rejoining -> Text(stringResource(R.string.rejoining, conv.peerName))
                 !conv.usable -> Text(stringResource(R.string.unusable))
-                else -> Composer(draft, { draft = it }, editing != null, !actions.busy, { editing = null; draft = "" }) {
+                else -> Composer(draft, { draft = it }, editing != null, !actions.busy, { editing = null; draft = "" }, { Attach(core, id, actions) }) {
                     val text = draft.trim()
                     val target = editing
                     actions.run<Unit>(then = { draft = ""; editing = null }) {
@@ -141,11 +169,26 @@ fun Chat(app: App, core: Core, conv: Conversation, revoked: Boolean, back: () ->
                 } else Bubble(m, accepted && !revoked,
                     onEdit = { editing = m.eventId; draft = m.text.orEmpty() },
                     onDelete = { deleting = m.eventId },
-                    onResend = { actions.run { core.resend(m.eventId) } })
+                    onResend = { actions.run { core.resend(m.eventId) } },
+                    onFile = { what ->
+                        when (what) {
+                            FileAction.DOWNLOAD -> actions.run { core.downloadFile(m.eventId) }
+                            FileAction.VIEW -> viewing = m
+                            FileAction.OPEN -> opening = m
+                            FileAction.SAVE -> { saving = m.eventId; external { save.launch(m.file!!.name) } }
+                            FileAction.SHARE -> external { context.hand(Intent.ACTION_SEND, m.eventId, m.file!!, "") }
+                        }
+                    })
             }
         }
     }
 
+    viewing?.let { m -> Viewer(core, m.eventId, m.file!!.name) { viewing = null } }
+    opening?.let { m ->
+        Confirm(stringResource(R.string.file_open_title), stringResource(R.string.file_open_text), stringResource(R.string.file_open), { opening = null }) {
+            external { context.hand(Intent.ACTION_VIEW, m.eventId, m.file!!, "") }
+        }
+    }
     deleting?.let { target ->
         Confirm(stringResource(R.string.delete), stringResource(R.string.delete_note), stringResource(R.string.delete), { deleting = null }) {
             actions.run { core.deleteMessage(id, target) }
@@ -162,10 +205,12 @@ fun Chat(app: App, core: Core, conv: Conversation, revoked: Boolean, back: () ->
 
 @Composable
 private fun Composer(
-    text: String, onChange: (String) -> Unit, editing: Boolean, enabled: Boolean, onCancel: () -> Unit, onSend: () -> Unit,
+    text: String, onChange: (String) -> Unit, editing: Boolean, enabled: Boolean, onCancel: () -> Unit,
+    attach: @Composable () -> Unit, onSend: () -> Unit,
 ) {
     if (editing) TextButton(onCancel) { Text(stringResource(R.string.cancel)) }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (!editing) attach()
         OutlinedTextField(text, onChange, Modifier.weight(1f), placeholder = { Text(stringResource(R.string.message_hint)) }, maxLines = 6)
         TextButton(onSend, enabled = enabled && text.isNotBlank()) {
             Text(stringResource(if (editing) R.string.save else R.string.send))
@@ -174,32 +219,51 @@ private fun Composer(
 }
 
 @Composable
-private fun Bubble(m: Message, accepted: Boolean, onEdit: () -> Unit, onDelete: () -> Unit, onResend: () -> Unit) {
+private fun Bubble(
+    m: Message, accepted: Boolean, onEdit: () -> Unit, onDelete: () -> Unit, onResend: () -> Unit, onFile: (FileAction) -> Unit,
+) {
     var menu by remember { mutableStateOf(false) }
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
     val text = m.text
+    val file = m.file
+    // Tocar un archivo hace lo más habitual; lo demás está en el menú.
+    val main = when {
+        file?.state == FileState.READY && file.viewable -> FileAction.VIEW
+        file?.state == FileState.REMOTE || file?.state == FileState.MISSING -> FileAction.DOWNLOAD.takeIf { accepted }
+        else -> null
+    }
     val ink = if (m.own) colors.onPrimaryContainer else colors.onSurface
     Box(Modifier.fillMaxWidth(), if (m.own) Alignment.CenterEnd else Alignment.CenterStart) {
         Column(
             Modifier.widthIn(max = 320.dp).clip(RoundedCornerShape(16.dp))
                 .background(if (m.own) colors.primaryContainer else colors.surfaceContainerHigh)
-                .combinedClickable(enabled = text != null, onLongClick = { menu = true }) { menu = true }
+                .combinedClickable(enabled = text != null || file != null, onLongClick = { menu = true }) {
+                    if (main != null) onFile(main) else menu = true
+                }
                 .padding(12.dp, 8.dp),
         ) {
-            if (text != null) Text(text, color = ink) else Text(stringResource(R.string.deleted), color = ink, fontStyle = FontStyle.Italic)
+            if (text != null) Text(text, color = ink) else if (file != null) FileContent(file, ink) else Text(stringResource(R.string.deleted), color = ink, fontStyle = FontStyle.Italic)
             Text(m.footer(), style = MaterialTheme.typography.labelSmall, color = ink)
             DropdownMenu(menu, { menu = false }) {
                 @Composable
                 fun entry(label: Int, action: () -> Unit) =
                     DropdownMenuItem({ Text(stringResource(label)) }, { menu = false; action() })
-                entry(R.string.copy) {
+                if (file != null) {
+                    if (main == FileAction.DOWNLOAD) entry(R.string.file_download) { onFile(main) }
+                    if (main == FileAction.VIEW) entry(R.string.file_view) { onFile(main) }
+                    if (file.state == FileState.READY) {
+                        entry(R.string.file_open) { onFile(FileAction.OPEN) }
+                        entry(R.string.file_save) { onFile(FileAction.SAVE) }
+                        entry(R.string.file_share) { onFile(FileAction.SHARE) }
+                    }
+                } else entry(R.string.copy) {
                     scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("", text))) }
                 }
                 if (m.own && accepted) {
                     if (m.status == Status.EXPIRED) entry(R.string.resend, onResend)
-                    entry(R.string.edit, onEdit)
+                    if (file == null) entry(R.string.edit, onEdit)
                     entry(R.string.delete, onDelete)
                 }
             }

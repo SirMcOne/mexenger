@@ -15,6 +15,7 @@ go build -o relay ./cmd/relay
 - `-host` forma parte de las firmas: debe coincidir con el nombre que usan los clientes. Cambiarlo invalida las que ya hayan preparado.
 - Sin `-tls-cert` y `-tls-key`, hay que ponerlo detrás de un proxy con TLS y declarar este en `-trusted-proxies`. Sin eso, todos los clientes comparten el límite por IP.
 - `RELAY_ACCESS_CODE` exige un código (`X-Access-Code`) para crear buzones y logs.
+- `-blob-gib` limita el espacio para adjuntos (20 GiB por defecto). Con `0` no se admiten.
 - Salud y métricas: `127.0.0.1:9090/healthz` y `/metrics`. No exponer.
 - `-insecure-no-limits` es solo para pruebas.
 - No incluir `-data` en copias de seguridad ni instantáneas.
@@ -31,8 +32,8 @@ go test ./internal/api -run '^$' -fuzz FuzzBodies -fuzztime 30s
 
 ## Estado
 
-Implementado: sesiones, buzones, WebSocket, log de commits, KeyPackages, límites, caducidad y purga.
-Pendiente: blobs (fase 4) y ACME.
+Implementado: sesiones, buzones, WebSocket, log de commits, KeyPackages, adjuntos, límites, caducidad y purga.
+Pendiente: ACME.
 
 ## Avisos
 

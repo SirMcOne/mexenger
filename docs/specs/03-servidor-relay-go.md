@@ -4,7 +4,7 @@
 
 Entrega temporal de bytes opacos y orden de commits. No tiene cuentas, contactos ni historial. Dos binarios Go estáticos: `relay` y `push-gateway`.
 
-**Estado:** implementado en `relay-go/` salvo blobs (§4.5, fase 4) y ACME.
+**Estado:** implementado en `relay-go/` salvo ACME.
 
 El relay ve metadatos (02 §9). No debe describirse como *zero-knowledge*.
 
@@ -115,11 +115,11 @@ Máximo 100 elementos de 4 KiB. `take` está limitado a 10 por hora y token, par
 
 | Método y ruta | Credencial | Resultado |
 |---|---|---|
-| `PUT /v1/blob/{blob_id}` | Sesión | Hasta 4 MiB más cabecera de cifrado. Incluye `X-Delete-Token-Hash`. `200` si es idéntico; `409` si difiere |
+| `PUT /v1/blob/{blob_id}?box={mailbox_id}` | Sesión que incluya ese buzón | Hasta 4 MiB más 64 bytes de cifrado. Incluye `X-Delete-Token-Hash`. `201`; `200` si es idéntico, y renueva el plazo; `409` si difiere; `507` sin espacio |
 | `GET /v1/blob/{blob_id}` | ID | Bytes; admite `Range` |
-| `DELETE /v1/blob/{blob_id}` | Token de borrado | `204` |
+| `DELETE /v1/blob/{blob_id}` | Token de borrado | `204`; `404` si no existe o el token no coincide |
 
-Se escribe en un archivo temporal, se sincroniza y se renombra. La cuota se aplica por buzón autenticado y por IP. Los blobs se sirven como `application/octet-stream`, con `nosniff`.
+Se escribe en un archivo temporal, se sincroniza y se renombra. Al arrancar se eliminan los archivos sin registro. La cuota se carga al buzón indicado y hay un tope para todo el relay. Los blobs caducan a los 15 días, uno más que los mensajes. `/v1/info` publica `max_blob`; `0` indica que no se admiten. Los blobs se sirven como `application/octet-stream`, con `nosniff`.
 
 ### 4.6 Salud
 
@@ -164,6 +164,9 @@ APNs queda fuera hasta que exista un cliente iOS: los avisos silenciosos no gara
 | Depósitos por IP | 600/min |
 | Buzones creados por IP | 100/día |
 | Blobs por buzón | 500 MiB activos |
+| Blobs en total | 20 GiB (`-blob-gib`) |
+| Peticiones de blobs por IP | 300/min |
+| Subidas simultáneas | 8 por IP, 64 en total |
 | Conexiones WebSocket por IP | 20 |
 
 - IPv6 se limita por prefijo `/64`.

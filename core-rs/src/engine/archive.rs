@@ -27,7 +27,7 @@ const REJOIN_TTL: i64 = 16 * DAY;
 const REJOIN_TRIES: i64 = 8;
 
 /// Debe coincidir con el índice `events_to_archive`.
-const PENDING: &str = "archive_seq IS NULL AND type IN ('message.text','message.edit','message.delete')";
+const PENDING: &str = "archive_seq IS NULL AND type IN ('message.text','message.media','message.edit','message.delete')";
 /// 1 entregado, 2 leído. En lo recibido solo cuenta que lo leímos nosotros.
 const MARK: &str = "CASE m.status WHEN 'read' THEN 2 WHEN 'delivered' THEN 1 WHEN 'received' THEN
     2 * EXISTS (SELECT 1 FROM receipts r WHERE r.event_id = m.event_id AND r.state = 2
@@ -40,6 +40,8 @@ pub struct ArchiveStatus {
     pub last_upload_at: Option<i64>,
     /// Mensajes que aún no están en el archivo.
     pub pending: u32,
+    /// Adjuntos que aún no están en el archivo.
+    pub pending_files: u32,
     /// Todavía no terminó de leer lo que ya había.
     pub restoring: bool,
     /// Partes del archivo que faltan o no se pueden leer.
@@ -286,6 +288,9 @@ impl Engine {
                 storage: Some((s.kind(), s.location())),
                 last_upload_at,
                 pending: pending + held,
+                pending_files: c.query_row(
+                    "SELECT count(*) FROM media WHERE state = 'ready' AND archived < length(chunks) / 32", [], |r| r.get(0),
+                )?,
                 restoring: import_at == 0,
                 missing: c.query_row("SELECT coalesce(sum(missing), 0) FROM archive_sources", [], |r| r.get(0))?,
                 error,
@@ -378,7 +383,8 @@ impl Engine {
             }
         }
         self.upload(x).await?;
-        self.clean(x).await
+        self.clean(x).await?;
+        self.archive_media(&x.store, &x.base, &x.target).await
     }
 
     fn current<T>(&self, x: &Ctx, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
@@ -589,6 +595,7 @@ impl Engine {
         for seq in there.difference(&known) {
             x.store.delete(&x.segment(&x.tag, *seq)).await?;
         }
+        self.check_media(&x.store, &x.base).await?;
         self.upload_keys(x).await
     }
 
@@ -724,7 +731,7 @@ impl Engine {
             let peer: Option<Option<Id32>> =
                 t.query_row("SELECT peer_user FROM conversations WHERE conv_id = ?", [e.conv_id], |r| r.get(0)).optional()?;
             let own = e.author_user == me.user_id;
-            if !matches!(&*e.kind, events::TEXT | events::EDIT | events::DELETE)
+            if !matches!(&*e.kind, events::TEXT | events::MEDIA | events::EDIT | events::DELETE)
                 || !peer.flatten().is_some_and(|p| own || p == e.author_user)
             {
                 continue;
@@ -869,6 +876,11 @@ impl Engine {
 
 // ---- Dentro de una transacción ----
 
+/// Carpeta del archivo de esta identidad.
+pub(super) fn media_base(c: &Connection) -> Result<String> {
+    Ok(base(&archive_id(c)?))
+}
+
 fn base(archive: &Id32) -> String {
     format!("mexenger/v1/{archive}/")
 }
@@ -901,6 +913,7 @@ fn use_storage(t: &Connection, s: Option<&Storage>) -> Result<()> {
         t.execute("UPDATE messages SET mark_state = 0, mark_seq = NULL", [])?;
         t.execute("UPDATE contacts SET archive_hash = NULL, archive_seq = NULL", [])?;
         t.execute("UPDATE archive_keys SET uploaded = 0", [])?;
+        t.execute("UPDATE media SET archived = 0", [])?;
         t.execute("UPDATE archive SET last_upload_at = NULL, target = ?", [new])?;
         for table in ["archive_segments", "archive_seen", "archive_sources"] {
             t.execute(&format!("DELETE FROM {table}"), [])?;
@@ -910,7 +923,7 @@ fn use_storage(t: &Connection, s: Option<&Storage>) -> Result<()> {
         "UPDATE archive SET storage = ?, import_at = 0, check_at = 0, retry_at = 0, failures = 0, error = NULL",
         [s.map(encode)],
     )?;
-    Ok(())
+    media::forget_dropped(t)
 }
 
 /// Deja pendiente todo lo que contenía un segmento propio.

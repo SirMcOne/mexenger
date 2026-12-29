@@ -22,11 +22,13 @@ type Limits struct {
 	CreatesPerDayIP    int
 	KeyPackagesPerHour int
 	WebSocketsPerIP    int
+	BlobsPerMinIP      int
+	UploadsPerIP       int // Simultáneas.
 }
 
 func DefaultLimits() Limits {
 	return Limits{RequestsPerMinIP: 1200, AuthPerMinIP: 60, DepositsPerMinIP: 600,
-		DepositsPerMinBox: 120, CreatesPerDayIP: 100, KeyPackagesPerHour: 10, WebSocketsPerIP: 20}
+		DepositsPerMinBox: 120, CreatesPerDayIP: 100, KeyPackagesPerHour: 10, WebSocketsPerIP: 20, BlobsPerMinIP: 300, UploadsPerIP: 8}
 }
 
 type bucket struct {
@@ -71,11 +73,11 @@ func (k *keyed) sweep() {
 }
 
 type limiters struct {
-	requests, auth, depositIP, depositBox, create, take *keyed
+	requests, auth, depositIP, depositBox, create, take, blobIP *keyed
 
-	maxWS int
-	mu    sync.Mutex
-	ws    map[string]int
+	ws, uploads *counter
+	// Cada subida ocupa hasta 4 MiB de memoria mientras llega.
+	slots chan struct{}
 }
 
 func newLimiters(l Limits) *limiters {
@@ -83,31 +85,41 @@ func newLimiters(l Limits) *limiters {
 		requests: newKeyed(l.RequestsPerMinIP, time.Minute), auth: newKeyed(l.AuthPerMinIP, time.Minute),
 		depositIP: newKeyed(l.DepositsPerMinIP, time.Minute), depositBox: newKeyed(l.DepositsPerMinBox, time.Minute),
 		create: newKeyed(l.CreatesPerDayIP, 24*time.Hour), take: newKeyed(l.KeyPackagesPerHour, time.Hour),
-		maxWS: l.WebSocketsPerIP, ws: map[string]int{},
+		blobIP: newKeyed(l.BlobsPerMinIP, time.Minute),
+		ws:     newCounter(l.WebSocketsPerIP), uploads: newCounter(l.UploadsPerIP), slots: make(chan struct{}, 64),
 	}
 }
 
 func (l *limiters) sweep() {
-	for _, k := range []*keyed{l.requests, l.auth, l.depositIP, l.depositBox, l.create, l.take} {
+	for _, k := range []*keyed{l.requests, l.auth, l.depositIP, l.depositBox, l.create, l.take, l.blobIP} {
 		k.sweep()
 	}
 }
 
-func (l *limiters) acquireWS(ip string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.ws[ip] >= l.maxWS {
+// counter limita usos simultáneos por IP.
+type counter struct {
+	max int
+	mu  sync.Mutex
+	m   map[string]int
+}
+
+func newCounter(max int) *counter { return &counter{max: max, m: map[string]int{}} }
+
+func (c *counter) acquire(ip string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m[ip] >= c.max {
 		return false
 	}
-	l.ws[ip]++
+	c.m[ip]++
 	return true
 }
 
-func (l *limiters) releaseWS(ip string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.ws[ip]--; l.ws[ip] <= 0 {
-		delete(l.ws, ip)
+func (c *counter) release(ip string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m[ip]--; c.m[ip] <= 0 {
+		delete(c.m, ip)
 	}
 }
 

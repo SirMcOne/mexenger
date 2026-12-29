@@ -65,13 +65,15 @@ El esquema vigente es [`core-rs/src/db/`](../../core-rs/src/db) (`schema.sql` y 
 | `messages` | Vista para la UI, reconstruible desde `events` |
 | `receipts`, `pending_receipts`, `gaps` | Acuses y detección de pérdidas |
 | `archive*` | Archivo BYOS: lugar, claves, segmentos propios y ajenos leídos |
+| `media` | Adjuntos: clave, trozos y transferencia en curso |
 | `routes`, `seen_rejoins` | Vuelta a las conversaciones tras recuperar |
 
 - Una conversación puede tener varios grupos (creación simultánea, reinicio, cambio de suite). Se envía por el activo de menor identificador y se recibe de todos.
 - Si llega otro `event_id` con una secuencia ya usada, se descarta sin bloquear la cola.
-- Fases posteriores añaden, mediante migraciones, `peer_kp_pools` y `media`.
+- Fases posteriores añaden, mediante migraciones, `peer_kp_pools`.
 - La búsqueda de texto usará FTS5 en la misma base cifrada. Al borrar un mensaje se elimina también del índice.
-- Los adjuntos locales se guardarán cifrados con su propia clave, fuera de SQLite.
+- Los adjuntos se guardan cifrados con su propia clave en la carpeta `<base>.media`. Si se mueve la base, debe moverse también la carpeta.
+- Un evento recibido por una versión que no lo conocía se muestra al actualizar.
 
 ### 3.3 Reintentos
 
@@ -108,7 +110,7 @@ El esquema vigente es [`core-rs/src/db/`](../../core-rs/src/db) (`schema.sql` y 
 - La frase se genera, se muestra y se comprueba antes de crear la identidad: si la app se cierra a medias, no queda una identidad sin copia.
 - `Engine` pertenece a `Application`. UI, `FcmService` y `SyncWorker` comparten instancia y proceso.
 - `FcmService` encola trabajo único acelerado, con `RUN_AS_NON_EXPEDITED_WORK_REQUEST` si no queda cuota.
-- `SyncWorker` llama a `sync_once` con plazo, publica notificaciones locales y después llama a `archive_if_due`, también con plazo.
+- `SyncWorker` llama a `sync_once` con plazo, publica notificaciones locales y después llama a `transfer_files` y `archive_if_due`, también con plazo.
 - FCM puede rebajar la prioridad si los avisos de alta prioridad no producen notificaciones visibles. Por eso los avisos de control, como los acuses, no deben despertar el teléfono: el cliente los agrupa con `X-Push: none` en el depósito.
 - Hay sincronización periódica de respaldo cada 15 minutos como mínimo; Doze puede retrasarla.
 - UnifiedPush se elige en ajustes. El aviso se envía sin cifrar, porque no lleva datos: los distribuidores que exigen Web Push (RFC 8291) pueden rechazarlo.
@@ -119,6 +121,8 @@ El esquema vigente es [`core-rs/src/db/`](../../core-rs/src/db) (`schema.sql` y 
 ### 4.4 UI
 
 Compose observa flujos alimentados por `Core.changes()`; nunca consulta la red. `FLAG_SECURE` es opcional en las conversaciones y obligatorio al mostrar la frase.
+
+Los adjuntos se descifran al leerlos. Otra app los abre mediante un `ContentProvider` propio, con permiso temporal y sin dejar una copia en claro. "Guardar en…" sí la crea, y la app lo avisa.
 
 ## 5. Desktop: Windows y Linux
 

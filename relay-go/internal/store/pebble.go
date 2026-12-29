@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -28,6 +29,7 @@ const (
 	pLast  = 'r' // box            → datos (last_resort)
 	pLog   = 'l' // log            → logRec
 	pEntry = 'e' // log epoch      → entryRec
+	pBlob  = 'f' // blob           → blobRec
 	pExp   = 'x' // expira clave   → vacío
 )
 
@@ -42,6 +44,7 @@ type boxRec struct {
 	KPs     uint32 `cbor:"k"`
 	Expires int64  `cbor:"x"`
 	Push    []byte `cbor:"p,omitempty"`
+	Blobs   uint64 `cbor:"f,omitempty"` // Bytes de blobs activos.
 }
 
 type logRec struct {
@@ -61,7 +64,12 @@ type Pebble struct {
 	opt   Options
 	boxes [256]sync.Mutex // Por el primer byte del ID.
 	logs  [256]sync.Mutex
+	blobs [256]sync.Mutex // Se toma antes que el del buzón.
 	purge sync.Mutex
+
+	blobDir   string
+	blobMu    sync.Mutex
+	blobBytes uint64 // Total en disco.
 }
 
 var _ Store = (*Pebble)(nil)
@@ -97,7 +105,11 @@ func OpenPebble(dir string, opt Options) (*Pebble, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Pebble{db: db, opt: opt}, nil
+	p := &Pebble{db: db, opt: opt, blobDir: filepath.Join(dir, "blobs")}
+	if err := p.recoverBlobs(); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	return p, nil
 }
 
 func (p *Pebble) Close() error { return p.db.Close() }
@@ -629,6 +641,9 @@ func (p *Pebble) expired(from, end []byte, limit int) ([][]byte, error) {
 func (p *Pebble) expire(xk []byte) error {
 	k := xk[9:]
 	id := wire.ID(k[1:33])
+	if k[0] == pBlob {
+		return p.expireBlob(id, xk)
+	}
 	locks := &p.boxes
 	if k[0] == pLog || k[0] == pEntry {
 		locks = &p.logs

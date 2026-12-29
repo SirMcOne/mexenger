@@ -4,6 +4,7 @@ package store
 import (
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	"github.com/SirMcOne/mexenger/relay-go/internal/wire"
@@ -19,12 +20,15 @@ var (
 
 type Options struct {
 	MessageTTL    time.Duration
+	BlobTTL       time.Duration
 	LogTTL        time.Duration
 	KeyPackageTTL time.Duration
 	IdleTTL       time.Duration // Buzones y logs sin uso.
 	MaxMessages   uint32
 	MaxBytes      uint64
 	MaxKP         uint32
+	MaxBlobBytes  uint64 // Por buzón.
+	MaxBlobTotal  uint64
 	Now           func() time.Time
 }
 
@@ -32,7 +36,9 @@ func DefaultOptions() Options {
 	const day = 24 * time.Hour
 	return Options{
 		MessageTTL: 14 * day, LogTTL: 30 * day, KeyPackageTTL: 60 * day, IdleTTL: 180 * day,
-		MaxMessages: 2000, MaxBytes: 64 << 20, MaxKP: 100, Now: time.Now,
+		MaxMessages: 2000, MaxBytes: 64 << 20, MaxKP: 100,
+		// Un día más que el mensaje que lo menciona.
+		BlobTTL: 15 * day, MaxBlobBytes: 500 << 20, MaxBlobTotal: 20 << 30, Now: time.Now,
 	}
 }
 
@@ -55,6 +61,11 @@ type Store interface {
 	// menos uno aunque supere maxBytes.
 	List(box wire.ID, after uint64, limit, maxBytes int) ([]wire.Message, error)
 	Ack(box wire.ID, blobs []wire.BlobID) error
+
+	// PutBlob carga el tamaño al buzón. Devuelve false si ya existía idéntico.
+	PutBlob(box, id wire.ID, deleteTokenHash wire.Hash, data []byte) (bool, error)
+	OpenBlob(id wire.ID) (*os.File, error)
+	DeleteBlob(id wire.ID, deleteTokenHash wire.Hash) error
 
 	AddKeyPackages(box wire.ID, kps []wire.KeyPackage) error
 	CountKeyPackages(box wire.ID) (uint32, error)

@@ -75,6 +75,15 @@ pub struct Net {
     /// Lo que guarda `https://dav.test`, compartible entre nodos.
     pub dav: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     pub dav_down: AtomicBool,
+    /// El relay olvidó los adjuntos; volver a subirlos no basta mientras siga activo.
+    pub blobs_gone: AtomicBool,
+    /// Altera los trozos que se descargan.
+    pub tamper: AtomicBool,
+    /// El relay no admite más adjuntos.
+    pub blobs_full: AtomicBool,
+    /// Peticiones de adjuntos por método.
+    pub blob_puts: AtomicU64,
+    pub blob_gets: AtomicU64,
 }
 
 /// WebDAV mínimo en memoria. Las carpetas existen siempre.
@@ -144,7 +153,21 @@ impl Transport for Faulty {
             let copy = Request { method: r.method.clone(), url, bearer: r.bearer.clone(), headers: vec![], body: r.body.clone() };
             self.0.send(copy).await?;
         }
-        let resp = self.0.send(r).await?;
+        let (blob, put) = (r.url.contains("/v1/blob/"), r.method == "PUT");
+        if blob {
+            if put && n.blobs_full.load(SeqCst) {
+                return Ok(Response { status: 507, ..Default::default() });
+            }
+            if r.method == "GET" && n.blobs_gone.load(SeqCst) {
+                return Ok(Response { status: 404, ..Default::default() });
+            }
+            (if put { &n.blob_puts } else { &n.blob_gets }).fetch_add(1, SeqCst);
+        }
+        let mut resp = self.0.send(r).await?;
+        if blob && !put && resp.status == 200 && n.tamper.load(SeqCst) {
+            let i = resp.body.len() / 2;
+            resp.body[i] ^= 1;
+        }
         if n.roll(&n.lose_response) { Err(NetError) } else { Ok(resp) }
     }
     async fn connect(&self, url: &str) -> std::result::Result<Box<dyn WsStream>, NetError> {
@@ -218,7 +241,11 @@ impl Node {
     pub async fn sync(&mut self) -> SyncSummary {
         loop {
             let r = async {
-                let s = self.sync_once().await?;
+                let mut s = self.sync_once().await?;
+                if self.transfer_files().await? {
+                    let more = self.sync_once().await?;
+                    s.incoming.extend(more.incoming);
+                }
                 self.archive_if_due().await.map(|_| s)
             };
             match r.await {

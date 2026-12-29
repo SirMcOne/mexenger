@@ -23,6 +23,7 @@ test-robolectric = "org.robolectric:robolectric:4.16"
 test-runner = "androidx.test:runner:1.7.0"
 test-work = { module = "androidx.work:work-testing", version.ref = "work" }
 work = { module = "androidx.work:work-runtime-ktx", version.ref = "work" }
+qr = "com.journeyapps:zxing-android-embedded:4.3.0"
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

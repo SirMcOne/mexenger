@@ -1,5 +1,6 @@
 package com.app.ui
 
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -30,7 +31,7 @@ import com.app.data.Session
 
 /** Sobrevive a los giros, pero la frase nunca llega al estado guardado en disco. */
 class SetupModel : ViewModel() {
-    enum class Step { PROFILE, PHRASE, CHECK, RESTORE }
+    enum class Step { PROFILE, PHRASE, CHECK, RESTORE, LINK }
 
     var step by mutableStateOf(Step.PROFILE)
     val phrase: List<String> = generatePhrase().split(" ")
@@ -52,6 +53,8 @@ fun Setup(session: Session, model: SetupModel = viewModel()) {
     }
     BackHandler(back != null) { model.step = back!! }
 
+    var device by rememberSaveable { mutableStateOf(Build.MODEL.orEmpty()) }
+
     fun create(phrase: String) = actions.run { session.create(phrase, name, relay.trim(), code.trim().ifEmpty { null }) }
 
     val title = when (model.step) {
@@ -59,6 +62,7 @@ fun Setup(session: Session, model: SetupModel = viewModel()) {
         SetupModel.Step.PHRASE -> R.string.phrase_title
         SetupModel.Step.CHECK -> R.string.check_title
         SetupModel.Step.RESTORE -> R.string.restore
+        SetupModel.Step.LINK -> R.string.link_title
     }
     Screen(stringResource(title), actions, back?.let { b -> { model.step = b } }) { padding ->
         Form(padding) {
@@ -73,6 +77,7 @@ fun Setup(session: Session, model: SetupModel = viewModel()) {
                     TextButton({ model.step = SetupModel.Step.RESTORE }, enabled = ready) {
                         Text(stringResource(R.string.setup_restore))
                     }
+                    TextButton({ model.step = SetupModel.Step.LINK }) { Text(stringResource(R.string.setup_link)) }
                 }
                 SetupModel.Step.PHRASE -> {
                     Secure()
@@ -81,6 +86,15 @@ fun Setup(session: Session, model: SetupModel = viewModel()) {
                     Wide(R.string.phrase_done) { model.step = SetupModel.Step.CHECK }
                 }
                 SetupModel.Step.CHECK -> Check(model, !actions.busy) { create(model.phrase.joinToString(" ")) }
+                SetupModel.Step.LINK -> {
+                    Text(stringResource(R.string.link_intro))
+                    Field(device, { device = it }, R.string.setup_device, KeyboardOptions(KeyboardCapitalization.Words))
+                    Field(relay, { relay = it }, R.string.setup_relay, uri, stringResource(R.string.setup_relay_hint))
+                    Field(code, { code = it }, R.string.setup_code, secret)
+                    Wide(R.string.link_action, !actions.busy && device.isNotBlank() && relay.isNotBlank()) {
+                        actions.run { session.link(device, relay.trim(), code.trim().ifEmpty { null }) }
+                    }
+                }
                 SetupModel.Step.RESTORE -> Restore(!actions.busy, ::create)
             }
         }

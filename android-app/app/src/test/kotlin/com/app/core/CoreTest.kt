@@ -24,7 +24,7 @@ class CoreTest {
     fun stop() = relay.close()
 
     private fun create(name: String, phrase: String = generatePhrase()) =
-        createCore(File(dir, "$name.db").path, ByteArray(32) { 7 }, name, url, null, phrase, true)
+        createCore(File(dir, "$name.db").path, ByteArray(32) { 7 }, name, "Móvil", url, null, phrase, true)
 
     @Test
     fun chat() = runBlocking {

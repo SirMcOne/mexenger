@@ -79,6 +79,30 @@ pub struct Message {
     pub status: Status,
     pub at: i64,
     pub cursor: String,
+    /// Aviso del sistema en lugar de un mensaje.
+    pub notice: Option<Notice>,
+}
+/// Cambio en los dispositivos del contacto.
+#[derive(uniffi::Enum)]
+pub enum Notice {
+    DeviceAdded,
+    DeviceRemoved,
+}
+#[derive(uniffi::Enum)]
+pub enum DeviceStatus {
+    /// Espera a que otro dispositivo lo apruebe.
+    Linking,
+    Ready,
+    /// Otro dispositivo lo quitó.
+    Revoked,
+}
+#[derive(uniffi::Record)]
+pub struct Device {
+    pub device_id: String,
+    pub name: String,
+    pub this_device: bool,
+    /// Falso si aún no completó el alta.
+    pub synced: bool,
 }
 #[derive(uniffi::Record)]
 pub struct Incoming {
@@ -94,6 +118,8 @@ pub struct SyncSummary {
 pub enum Change {
     Conversations,
     Messages { conv_id: String },
+    /// Dispositivos propios o estado de este.
+    Devices,
     /// Se perdieron avisos: hay que releerlo todo.
     All,
 }
@@ -146,15 +172,25 @@ pub fn generate_phrase() -> String {
 
 /// Crea la identidad de `phrase` en este dispositivo.
 #[uniffi::export]
+#[allow(clippy::too_many_arguments)]
 pub fn create_core(
-    path: String, key: Vec<u8>, name: String, relay_url: String, access_code: Option<String>, phrase: String,
-    allow_insecure: bool,
+    path: String, key: Vec<u8>, name: String, device_name: String, relay_url: String, access_code: Option<String>,
+    phrase: String, allow_insecure: bool,
 ) -> Result<Arc<Core>> {
     let phrase = Zeroizing::new(phrase);
-    let profile = core_rs::Profile { display_name: name, relay_url, access_code };
+    let profile = core_rs::Profile { display_name: name, device_name, relay_url, access_code };
     let key = key32(key)?;
     let (e, _) = Engine::create(Path::new(&path), &key, profile, Some(phrase.as_str()), options(allow_insecure)?)?;
     Ok(Arc::new(Core(e)))
+}
+
+/// Prepara este dispositivo para unirse a una identidad que ya existe en otro.
+#[uniffi::export]
+pub fn link_core(
+    path: String, key: Vec<u8>, device_name: String, relay_url: String, access_code: Option<String>, allow_insecure: bool,
+) -> Result<Arc<Core>> {
+    let key = key32(key)?;
+    Ok(Arc::new(Core(Engine::link(Path::new(&path), &key, &device_name, &relay_url, access_code, options(allow_insecure)?)?)))
 }
 
 /// `NotFound` si aún no se creó una identidad.
@@ -171,6 +207,32 @@ pub struct Core(Arc<Engine>);
 impl Core {
     pub fn user_id(&self) -> Result<String> {
         Ok(self.0.user_id()?.to_string())
+    }
+    pub fn status(&self) -> Result<DeviceStatus> {
+        Ok(match self.0.status()? {
+            core_rs::DeviceStatus::Linking => DeviceStatus::Linking,
+            core_rs::DeviceStatus::Ready => DeviceStatus::Ready,
+            core_rs::DeviceStatus::Revoked => DeviceStatus::Revoked,
+        })
+    }
+    /// Nombre del dispositivo que pide acceso. No lo aprueba.
+    pub fn inspect_link(&self, uri: String) -> Result<String> {
+        Ok(self.0.inspect_link(&uri)?.name)
+    }
+    /// Da a ese dispositivo acceso a la cuenta. Pedir antes confirmación.
+    pub fn approve_device(&self, uri: String) -> Result<()> {
+        Ok(self.0.approve_device(&uri)?)
+    }
+    /// Solo el dispositivo principal puede añadir y quitar otros.
+    pub fn is_admin(&self) -> Result<bool> {
+        Ok(self.0.is_admin()?)
+    }
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        let v = self.0.devices()?.into_iter();
+        Ok(v.map(|d| Device { device_id: d.device_id.to_string(), name: d.name, this_device: d.this, synced: d.synced }).collect())
+    }
+    pub fn revoke_device(&self, device_id: String) -> Result<()> {
+        Ok(self.0.revoke_device(id16(&device_id)?)?)
     }
     pub fn accept_invite(&self, uri: String) -> Result<String> {
         Ok(self.0.accept_invite(&uri)?.to_string())
@@ -222,6 +284,10 @@ impl Core {
             },
             at: m.at,
             cursor: m.cursor,
+            notice: m.notice.map(|n| match n {
+                core_rs::Notice::DeviceAdded => Notice::DeviceAdded,
+                core_rs::Notice::DeviceRemoved => Notice::DeviceRemoved,
+            }),
         })
         .collect())
     }
@@ -262,6 +328,10 @@ impl Core {
     pub async fn create_invite(&self) -> Result<String> {
         Ok(self.0.create_invite().await?)
     }
+    /// Código que debe leer el dispositivo principal. Vale una hora.
+    pub async fn link_uri(&self) -> Result<String> {
+        Ok(self.0.link_uri().await?)
+    }
     pub async fn sync_once(&self) -> Result<SyncSummary> {
         Ok(self.0.sync_once().await?.into())
     }
@@ -281,6 +351,7 @@ impl Changes {
     pub async fn next(&self) -> Option<Change> {
         match self.0.lock().await.recv().await {
             Ok(core_rs::Change::Conversations) => Some(Change::Conversations),
+            Ok(core_rs::Change::Devices) => Some(Change::Devices),
             Ok(core_rs::Change::Messages(c)) => Some(Change::Messages { conv_id: c.to_string() }),
             Err(broadcast::error::RecvError::Lagged(_)) => Some(Change::All),
             Err(broadcast::error::RecvError::Closed) => None,

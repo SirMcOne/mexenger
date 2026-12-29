@@ -12,6 +12,8 @@ use crate::error::{CoreError, Result};
 const CERT: &str = "mx/device-cert/v1";
 const LIST: &str = "mx/device-list/v1";
 
+pub const MAX_DEVICES: usize = 5;
+
 /// Semilla de 256 bits. Solo existe durante el alta o la recuperación.
 pub struct Seed(Zeroizing<[u8; 32]>);
 
@@ -44,6 +46,10 @@ pub fn user_id(ik_pub: &Id32) -> Id32 {
 pub fn direct_conv_id(a: &Id32, b: &Id32) -> Id32 {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     hash("mx/direct/v1", &[lo.0, hi.0].concat())
+}
+
+pub fn self_conv_id(user: &Id32) -> Id32 {
+    hash("mx/self/v1", &user.0)
 }
 
 /// 12 grupos de 5 dígitos, iguales en ambos lados.
@@ -100,7 +106,7 @@ impl DeviceList {
     pub fn verify(s: &Signed, ik_pub: &Id32) -> Result<Self> {
         s.check(ik_pub, LIST)?;
         let l: Self = s.peek()?;
-        if l.v != 1 || l.user_id != user_id(ik_pub) || l.devices.is_empty() || l.devices.len() > 5 {
+        if l.v != 1 || l.user_id != user_id(ik_pub) || l.devices.is_empty() || l.devices.len() > MAX_DEVICES {
             return Err(CoreError::Invalid("lista de dispositivos"));
         }
         Ok(l)
@@ -123,6 +129,14 @@ impl MailboxAddress {
         // Una clave degenerada haría fallar todos los envíos posteriores.
         crate::envelope::seal(&self.ek_pub, &self.mailbox_id, crate::envelope::LOG_HINT, vec![]).map(drop)
     }
+}
+
+/// Buzón con el que se escribe a un dispositivo en un grupo.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PeerAddress {
+    pub device_id: Id16,
+    pub user_id: Id32,
+    pub address: MailboxAddress,
 }
 
 /// Acepta solo `https://host[:puerto]`. HTTP se limita al propio equipo y a

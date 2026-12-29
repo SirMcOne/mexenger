@@ -20,8 +20,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** Dueña del único núcleo del proceso: UI, avisos y tareas lo comparten. */
@@ -43,8 +43,7 @@ class App : Application(), Configuration.Provider {
         push = Push(this)
         SyncWorker.schedulePeriodic(this)
         scope.launch {
-            session.core.filterNotNull().first()
-            push.refresh()
+            session.core.filterNotNull().collect { push.refresh() }
         }
         ProcessLifecycleOwner.get().lifecycle.addObserver(Live())
     }
@@ -55,14 +54,16 @@ class App : Application(), Configuration.Provider {
 
         override fun onStart(owner: LifecycleOwner) {
             job = scope.launch {
-                val core = session.core.filterNotNull().first()
-                while (true) {
-                    try {
-                        core.run(this@Live)
-                    } catch (e: MxException) {
-                        Log.e("mx", "la conexión en vivo se detuvo: ${e.javaClass.simpleName}")
+                // Cambia si se cancela un alta y se empieza otra.
+                session.core.collectLatest { core ->
+                    while (core != null) {
+                        try {
+                            core.run(this@Live)
+                        } catch (e: MxException) {
+                            Log.e("mx", "la conexión en vivo se detuvo: ${e.javaClass.simpleName}")
+                        }
+                        delay(30_000)
                     }
-                    delay(30_000)
                 }
             }
         }

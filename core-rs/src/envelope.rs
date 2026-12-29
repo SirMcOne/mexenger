@@ -25,6 +25,7 @@ pub struct Payload {
 
 pub const MLS: &str = "mls";
 pub const WELCOME: &str = "welcome";
+pub const LINK: &str = "link";
 pub const LOG_HINT: &str = "log-hint";
 
 /// Rellena para que `len + overhead` sea exactamente uno de los tamaños.

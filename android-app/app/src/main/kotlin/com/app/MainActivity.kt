@@ -16,6 +16,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.app.data.Session
 import com.app.ui.AppTheme
 import com.app.ui.Home
+import com.app.ui.Linking
 import com.app.ui.Setup
 import com.app.ui.Unreadable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,9 +43,10 @@ class MainActivity : ComponentActivity() {
                     Session.State.LOADING -> {}
                     Session.State.NEW -> Setup(app.session)
                     Session.State.UNREADABLE -> Unreadable(app.session)
-                    Session.State.READY -> core?.let {
+                    Session.State.LINKING -> core?.let { Linking(app.session, it) }
+                    Session.State.READY, Session.State.REVOKED -> core?.let {
                         AskNotifications()
-                        Home(app, it, request)
+                        Home(app, it, request, state == Session.State.REVOKED)
                     }
                 }
             }

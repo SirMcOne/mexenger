@@ -43,6 +43,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -52,6 +53,7 @@ import com.app.core.ContactState
 import com.app.core.Conversation
 import com.app.core.Core
 import com.app.core.Message
+import com.app.core.Notice
 import com.app.core.Status
 import com.app.data.messagesFlow
 import java.text.DateFormat
@@ -63,7 +65,7 @@ private const val PAGE = 50
 private enum class Dialog { VERIFY, BLOCK }
 
 @Composable
-fun Chat(app: App, core: Core, conv: Conversation, back: () -> Unit) {
+fun Chat(app: App, core: Core, conv: Conversation, revoked: Boolean, back: () -> Unit) {
     val id = conv.convId
     val actions = rememberActions()
     var limit by rememberSaveable(id) { mutableIntStateOf(PAGE) }
@@ -102,6 +104,7 @@ fun Chat(app: App, core: Core, conv: Conversation, back: () -> Unit) {
     }, bottom = {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(12.dp)) {
             when {
+                revoked -> Text(stringResource(R.string.revoked))
                 conv.contact == ContactState.REQUESTED -> {
                     Text(stringResource(R.string.request_text, conv.peerName))
                     Row(Modifier.fillMaxWidth(), Arrangement.End) {
@@ -127,7 +130,14 @@ fun Chat(app: App, core: Core, conv: Conversation, back: () -> Unit) {
             reverseLayout = true, verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.Bottom),
         ) {
             items(messages, { it.eventId }) { m ->
-                Bubble(m, accepted,
+                val notice = m.notice
+                if (notice != null) {
+                    val text = if (notice == Notice.DEVICE_ADDED) R.string.notice_added else R.string.notice_removed
+                    Text(
+                        stringResource(text, conv.peerName), Modifier.fillMaxWidth().padding(8.dp), textAlign = TextAlign.Center,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                } else Bubble(m, accepted && !revoked,
                     onEdit = { editing = m.eventId; draft = m.text.orEmpty() },
                     onDelete = { deleting = m.eventId },
                     onResend = { actions.run { core.resend(m.eventId) } })

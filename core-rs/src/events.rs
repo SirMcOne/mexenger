@@ -12,6 +12,11 @@ pub const DELETE: &str = "message.delete";
 pub const ADDRESS: &str = "address.update";
 pub const RECEIPT: &str = "receipt";
 pub const RESEND: &str = "message.resend";
+pub const SEQ_BASE: &str = "seq.base";
+// Solo entre dispositivos propios.
+pub const SELF_CONTACTS: &str = "self.contacts";
+pub const SELF_DEVICE: &str = "self.device";
+pub const SELF_KP: &str = "self.kp";
 
 pub const MAX_TEXT: usize = 32 << 10;
 const MAX_DRIFT_MS: u64 = 5 * 60 * 1000;
@@ -56,8 +61,15 @@ pub struct Resend {
     pub seqs: Vec<u64>,
 }
 
+/// Respuesta a `Resend`: lo anterior a `from` no puede reenviarse, porque ese
+/// dispositivo aún no era miembro.
+#[derive(Serialize, Deserialize)]
+pub struct SeqBase {
+    pub from: u64,
+}
+
 pub fn is_ephemeral(kind: &str) -> bool {
-    matches!(kind, RECEIPT | RESEND)
+    matches!(kind, RECEIPT | RESEND | SEQ_BASE)
 }
 
 /// UUIDv7.
@@ -71,6 +83,10 @@ pub fn new_event_id(now_ms: i64) -> Id16 {
 
 fn hlc_text(h: u64) -> String {
     format!("{h:016x}")
+}
+/// Orden de un cambio local que no es un evento.
+pub fn stamp(c: &Connection, now_ms: i64, device: &Id16) -> Result<String> {
+    Ok(format!("{}:{device}", hlc_text(tick(c, now_ms)?)))
 }
 fn order_key(e: &Event) -> String {
     format!("{}:{}:{}", hlc_text(e.hlc), e.author_device, e.event_id)
@@ -96,6 +112,14 @@ fn observe(c: &Connection, now_ms: i64, remote: u64) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Author {
+    ThisDevice,
+    /// Otro dispositivo del mismo usuario.
+    Sibling,
+    Peer,
+}
+
 #[derive(PartialEq, Debug)]
 pub enum Ingest {
     New,
@@ -104,7 +128,7 @@ pub enum Ingest {
 }
 
 /// Guarda un evento durable y actualiza la vista.
-pub fn ingest(c: &Connection, e: &Event, own: bool, now_ms: i64) -> Result<Ingest> {
+pub fn ingest(c: &Connection, e: &Event, by: Author, now_ms: i64) -> Result<Ingest> {
     if e.v != 1 || e.device_seq == 0 || e.device_seq > i64::MAX as u64 || e.kind.len() > 64 {
         return Err(CoreError::Invalid("evento"));
     }
@@ -135,7 +159,7 @@ pub fn ingest(c: &Connection, e: &Event, own: bool, now_ms: i64) -> Result<Inges
         (DELETE, Some(b)) => Some(decode::<Delete>(b)?.target),
         _ => None,
     };
-    if !own {
+    if by != Author::ThisDevice {
         observe(c, now_ms, e.hlc)?;
         track_gap(c, e, now_ms)?;
     }
@@ -153,7 +177,12 @@ pub fn ingest(c: &Connection, e: &Event, own: bool, now_ms: i64) -> Result<Inges
             "INSERT INTO messages (event_id, conv_id, author_user, order_key, status, at) VALUES (?,?,?,?,?,?)",
             params![
                 e.event_id, e.conv_id, e.author_user, order_key(e),
-                if own { "pending" } else { "received" }, now_ms
+                match by {
+                    Author::ThisDevice => "pending",
+                    Author::Sibling => "sent",
+                    Author::Peer => "received",
+                },
+                now_ms
             ],
         )?;
         project(c, &e.event_id)?;
@@ -309,8 +338,8 @@ mod tests {
     fn result(events: &[Event]) -> (Option<String>, bool, bool) {
         let c = conn();
         for e in events {
-            assert_eq!(ingest(&c, e, false, 1000).unwrap(), Ingest::New);
-            assert_eq!(ingest(&c, e, false, 1000).unwrap(), Ingest::Duplicate);
+            assert_eq!(ingest(&c, e, Author::Peer, 1000).unwrap(), Ingest::New);
+            assert_eq!(ingest(&c, e, Author::Peer, 1000).unwrap(), Ingest::Duplicate);
         }
         assert_eq!(c.query_row("SELECT count(*) FROM gaps", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         c.query_row("SELECT text, edited, deleted FROM messages", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
@@ -338,9 +367,9 @@ mod tests {
     fn deletion_erases_content() {
         let c = conn();
         let t = event(1, 1, 10, TEXT, body(&Text { text: "secreto".into() }));
-        ingest(&c, &t, false, 0).unwrap();
-        ingest(&c, &event(1, 2, 11, DELETE, body(&Delete { target: t.event_id })), false, 0).unwrap();
-        ingest(&c, &event(1, 3, 12, EDIT, body(&Edit { target: t.event_id, text: "secreto".into() })), false, 0).unwrap();
+        ingest(&c, &t, Author::Peer, 0).unwrap();
+        ingest(&c, &event(1, 2, 11, DELETE, body(&Delete { target: t.event_id })), Author::Peer, 0).unwrap();
+        ingest(&c, &event(1, 3, 12, EDIT, body(&Edit { target: t.event_id, text: "secreto".into() })), Author::Peer, 0).unwrap();
         let n: i64 = c.query_row("SELECT count(*) FROM events WHERE instr(body, CAST('secreto' AS BLOB))", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
     }
@@ -349,13 +378,13 @@ mod tests {
     fn rejects_reused_sequence_and_limits_clock() {
         let c = conn();
         let text = |x: &str| body(&Text { text: x.into() });
-        ingest(&c, &event(1, 5, 10 << 16, TEXT, text("a")), false, 10).unwrap();
+        ingest(&c, &event(1, 5, 10 << 16, TEXT, text("a")), Author::Peer, 10).unwrap();
         assert_eq!(c.query_row("SELECT count(*) FROM gaps", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
         let mut twin = event(1, 5, 11 << 16, TEXT, text("b"));
         twin.event_id = Id16([9; 16]);
-        assert!(ingest(&c, &twin, false, 10).is_err());
-        ingest(&c, &event(1, 6, u64::MAX, TEXT, text("futuro")), false, 10).unwrap();
+        assert!(ingest(&c, &twin, Author::Peer, 10).is_err());
+        ingest(&c, &event(1, 6, u64::MAX, TEXT, text("futuro")), Author::Peer, 10).unwrap();
         assert!(tick(&c, 11).unwrap() >> 16 < 1000, "un reloj ajeno absurdo no arrastra al nuestro");
-        assert!(ingest(&c, &event(1, 7, 1, TEXT, text("")), false, 10).is_err());
+        assert!(ingest(&c, &event(1, 7, 1, TEXT, text("")), Author::Peer, 10).is_err());
     }
 }

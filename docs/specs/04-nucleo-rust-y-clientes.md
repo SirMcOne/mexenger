@@ -53,7 +53,7 @@ PRAGMA busy_timeout = 5000;
 
 ### 3.2 Esquema
 
-El esquema vigente es [`core-rs/src/db/schema.sql`](../../core-rs/src/db/schema.sql). Las tablas MLS las crea y migra `openmls_sqlite_storage`, sin tocarlas. Los instantes `*_at` son milisegundos Unix UTC.
+El esquema vigente es [`core-rs/src/db/`](../../core-rs/src/db) (`schema.sql` y migraciones numeradas). Las tablas MLS las crea y migra `openmls_sqlite_storage`, sin tocarlas. Los instantes `*_at` son milisegundos Unix UTC.
 
 | Tabla | Función |
 |---|---|

@@ -24,7 +24,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val app = applicationContext as App
-        if (app.session.state.first { it != Session.State.LOADING } != Session.State.READY) return Result.success()
+        app.session.state.first { it != Session.State.LOADING }
         val core = app.session.core.value ?: return Result.success()
         val summary = try {
             withTimeoutOrNull(TIMEOUT) { core.syncOnce() }

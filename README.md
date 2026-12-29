@@ -45,6 +45,22 @@ mx --db alicia.db chats && mx --db alicia.db accept Bruno
 
 Y en dos terminales, `mx --db alicia.db chat Bruno` y `mx --db bruno.db chat Alicia`.
 
+## Añadir otro dispositivo
+
+`link` muestra un código y espera. Usa el mismo relay que el dispositivo principal:
+
+```bash
+mx --db portatil.db link --device Portátil --relay http://127.0.0.1:8080
+```
+
+En otra terminal, apruébalo desde el dispositivo principal:
+
+```bash
+mx --db alicia.db approve "<código>"
+```
+
+`mx --db alicia.db devices` los lista, y `revoke Portátil` lo quita. En Android está en Ajustes, Dispositivos.
+
 ## Pruebas
 
 ```bash

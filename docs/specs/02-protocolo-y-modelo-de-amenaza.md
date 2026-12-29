@@ -2,7 +2,7 @@
 
 Los términos DEBE y NO DEBE son normativos.
 
-**Estado:** `core-rs` implementa el chat 1-a-1 con un dispositivo por usuario. Pendiente: varios dispositivos (§2.3, §3.3), grupos, reinicio de grupo (§4.3), `rejoin`, adjuntos (§7) y archivo BYOS (§8).
+**Estado:** `core-rs` implementa el chat 1-a-1 con hasta 5 dispositivos por usuario. Pendiente: reserva en el relay (§3.3), grupos, reinicio de grupo (§4.3), `rejoin`, adjuntos (§7) y archivo BYOS (§8).
 
 ## 1. Convenciones
 
@@ -44,14 +44,31 @@ El primer dispositivo es administrador. Los demás no reciben `IK` salvo decisi�
 
 Los clientes DEBEN rechazar una hoja MLS cuyo certificado no sea válido, cuya clave no coincida o que no figure en la última lista conocida. Si llegan dos listas distintas con la misma versión, DEBEN bloquear los cambios de dispositivos de ese contacto y avisar. Añadir un dispositivo se muestra en la conversación.
 
-### 2.3 Revocación
+### 2.3 Alta y revocación
 
-1. Un administrador publica una `DeviceList` sin el dispositivo.
-2. Lo elimina de `self_sync` y de todas las conversaciones.
-3. Rota la clave de archivo (§8).
-4. La app pide cambiar las credenciales BYOS, que el dispositivo revocado conocía.
+**Alta.** Los mensajes 2 y 3 van en sobres de tipo `link` (§5).
 
-Lo ya descifrado en el dispositivo perdido no se puede recuperar ni borrar a distancia de forma garantizada.
+1. El dispositivo nuevo muestra `mexenger://d#<base64url>`: `{v, device_id, dk_pub, name, address, expires_at}` firmado por su `DK`. Caduca en una hora.
+2. El administrador muestra el nombre, pide confirmación y responde a `address` con `{v, cert, list, name, recovery_pub, admin, reply, spares}`. `spares` es el número de KeyPackages que necesita.
+3. El nuevo comprueba que el certificado es para su clave y que la lista lo incluye, y envía a `reply` sus KeyPackages, firmados por su `DK`.
+4. El administrador lo añade a los grupos (reconciliación).
+
+El código da acceso a la cuenta a quien lo haya generado. Por eso los clientes DEBEN advertirlo antes de confirmar y NO DEBEN abrirlo desde un enlace. Quien vea el código antes que el administrador puede vincular el dispositivo nuevo a *otra* cuenta; no obtiene acceso a ninguna.
+
+**Reconciliación.** Cada dispositivo compara la lista propia con sus grupos y publica un commit que añade a los que faltan y quita a los que sobran. Si varios lo intentan, el log elige uno y los demás vuelven a comparar.
+
+Para añadir a un hermano desconectado, cada dispositivo reserva a cada uno de los demás 10 KeyPackages mediante `self.kp`, y repone cuando quedan menos de 5. Se gastan durante 30 días y valen 60. Los Welcomes llegan a una *entrada* común del dispositivo. Al entrar en un grupo, crea un buzón propio y lo anuncia con `address.update` cuando ya existe en el relay.
+
+**Revocación.**
+
+1. Un administrador firma una `DeviceList` sin el dispositivo. Desde ese momento ya no le envía nada.
+2. Se elimina de `self_sync` y de todas las conversaciones por reconciliación.
+3. El revocado, al leerlo, borra sus buzones y KeyPackages, y conserva los mensajes en modo de lectura.
+4. Pendiente (fase 4): rotar la clave de archivo (§8) y pedir el cambio de credenciales BYOS.
+
+Lo ya descifrado en el dispositivo perdido no se puede recuperar ni borrar a distancia de forma garantizada. Hasta que un contacto aplica el commit, sus mensajes aún llegan al revocado: normalmente segundos, o hasta que ese contacto se conecte. El revocado conserva direcciones de buzones a las que puede enviar basura, que se descarta.
+
+Recuperar la identidad desde la frase emite una lista con un solo dispositivo: los anteriores quedan fuera a medida que los contactos aceptan una invitación nueva.
 
 ### 2.4 Código de seguridad
 
@@ -103,6 +120,8 @@ Para que un contacto te añada a un grupo estando offline, cada dispositivo publ
 
 Una extensión de aplicación del GroupContext contiene `{conv_id, type, admins[], log}`, con `log = {relay_url, log_id, read_token}`. Al formar parte del estado MLS, todos validan con los mismos datos.
 
+Un commit que cambia dispositivos lleva en sus datos autenticados `{v, list, added: [{device_id, user_id, address}]}`. Para que todos decidan lo mismo, cada grupo recuerda la última lista de cada usuario aceptada **en ese grupo**. El Welcome la entrega a quien entra. El commit se rechaza si la lista es anterior, si tiene la misma versión y otro contenido, si queda alguna hoja del autor fuera de ella, o si quita un dispositivo que sigue en ella. No se comprueba la vigencia de los KeyPackages al aplicar el log, porque dependería del reloj de cada miembro: la comprueba quien añade.
+
 Un commit solo es válido si:
 
 - Añade o elimina a otros usuarios, o cambia metadatos, y su autor es administrador; o
@@ -151,13 +170,13 @@ Reglas:
 ```text
 Envelope = 0x01 || enc (32 B) || HPKE.Seal(ek_pub, info="mx/env/v1", aad=mailbox_id, Padded)
 Padded   = CBOR({kind, body}) || 0x80 || 0x00...
-kind     = "mls" | "welcome" | "rejoin" | "log-hint"
+kind     = "mls" | "welcome" | "link" | "rejoin" | "log-hint"
 ```
 
 - Tamaño total del `Envelope`: exactamente 1, 4, 16, 64 o 256 KiB.
-- `welcome` lleva el nombre de quien invita, el Welcome (con el árbol MLS incluido), los buzones de los miembros y las listas de dispositivos. Si no cabe, el contenido va en un blob cifrado.
+- `welcome` lleva el nombre de quien invita, el Welcome (con el árbol MLS incluido), los buzones de los miembros y una lista de dispositivos por usuario. Entre dispositivos propios incluye además el contacto y los nombres de los dispositivos; solo se acepta si MLS confirma que lo envía uno propio. Si no cabe, el contenido va en un blob cifrado.
 - HPKE no autentica al emisor. La autenticidad procede de MLS o, en `rejoin`, de la firma de `IK`.
-- `log-hint` está vacío e indica que se consulte el log. No está autenticado: solo provoca una lectura, como máximo una por minuto y conversación.
+- `log-hint` está vacío e indica que se consulte el log. No está autenticado: solo provoca una lectura, como máximo una cada 10 segundos y conversación. Si llega antes, se aplaza en lugar de descartarse.
 - `rejoin` contiene `{conv_id, device_list, bundle, issued_at, nonce}`. Se rechaza si tiene más de 14 días o se repite el nonce.
 
 ## 6. Eventos
@@ -169,7 +188,7 @@ Event = {v, event_id, conv_id, author_user, author_device, device_seq, hlc, type
 ```
 
 - `event_id`: UUIDv7. El reenvío conserva el mismo ID.
-- `device_seq`: contador por dispositivo y conversación, desde 1 y sin huecos. Permite detectar pérdidas. Los eventos efímeros (`receipt`, `message.resend`) usan 0 y no se guardan.
+- `device_seq`: contador por dispositivo y conversación, desde 1 y sin huecos. Permite detectar pérdidas. Los eventos efímeros (`receipt`, `message.resend`, `seq.base`) usan 0 y no se guardan.
 - `body`: bytes con el CBOR propio del tipo, o nulo si el autor ya eliminó el contenido.
 - Los `device_id` DEBEN ser únicos en el grupo: si no, un miembro podría ocupar la secuencia de otro.
 - El receptor DEBE comprobar que `author_user`, `author_device` y `conv_id` coinciden con la hoja MLS y el grupo que cifraron el mensaje.
@@ -192,15 +211,19 @@ Un HLC más de 5 minutos por delante del reloj local no hace avanzar el reloj pr
 | `message.resend`, `media.request` | Petición; no se muestra |
 | `conv.meta` | Título e imagen; solo administradores; gana el mayor orden |
 | `conv.leave`, `device.list`, `address.update`, `kp.pool` | Control |
-| `self.*` | Solo en `self_sync`: contactos, lectura, ajustes, claves de archivo |
+| `seq.base` | `{from}`: el autor no reenviará a ese dispositivo nada anterior |
+| `self.contacts` | Solo en `self_sync`. Estado y verificación por separado; gana la marca de tiempo mayor |
+| `self.device`, `self.kp` | Solo en `self_sync`: nombre del dispositivo y KeyPackages reservados |
 
 Un evento que llega antes que su objetivo se guarda y se aplica después. Al procesar un borrado se vacía el contenido del mensaje y sus ediciones, y se elimina el adjunto local. Es una petición a clientes honestos, no una garantía.
 
 ### 6.4 Entrega y reenvío
 
 - Cada dispositivo acusa por lotes. Los acuses no se acusan. `read` es opcional y recíproco.
+- `delivered` solo se envía al contacto. `read` va también a los dispositivos propios, que así marcan el mensaje como leído. Un acuse que llega antes que su mensaje se guarda.
+- Lo que envía un dispositivo no despierta a los demás del mismo usuario.
 - Al detectar un hueco en `device_seq`, el receptor espera 1 minuto y envía `message.resend`.
-- El autor vuelve a cifrar el evento original para ese dispositivo si era miembro cuando se creó. NO DEBE reenviar eventos anteriores a su incorporación.
+- El autor vuelve a cifrar el evento original para ese dispositivo si era miembro cuando se creó. NO DEBE reenviar eventos anteriores a su incorporación: responde con `seq.base`, y el receptor deja de pedirlos.
 - Sin acuse a los 14 días, el mensaje pasa a `expired` y la UI ofrece reenviar.
 
 ## 7. Adjuntos
@@ -243,6 +266,7 @@ mexenger/v1/{archive_id}/
 | Pasarela push | Contenido y buzón | Token FCM, relay y horario |
 | Contacto malicioso | Otras conversaciones | Lo que recibe, capturas, reenvíos |
 | Ladrón con dispositivo apagado | Base de datos | Depende del bloqueo y del almacén de claves |
+| Dispositivo propio comprometido, no administrador | `IK`: no puede añadir ni quitar dispositivos | Mensajes, contactos y su verificación hasta revocarlo |
 | Malware en dispositivo desbloqueado | — | Todo |
 
 ### 9.2 Metadatos que el relay puede inferir

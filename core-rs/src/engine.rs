@@ -1,7 +1,7 @@
 //! Fachada pública. Las lecturas y escrituras son locales; solo `sync_once`,
 //! `create_invite` y `run` usan la red, y nunca con una transacción abierta.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,16 +17,22 @@ use crate::codec::{decode, encode, hash, random, Id16, Id32, Signed};
 use crate::db::{self, Db};
 use crate::envelope as env;
 use crate::error::{CoreError, Result};
-use crate::events::{self, Event, Ingest};
-use crate::identity::{self, direct_conv_id, normalize_relay, DeviceCert, DeviceList, MailboxAddress, Seed};
-use crate::mls::{self, Decrypted, Device, GroupMeta, LogRef, Provider};
+use crate::events::{self, Author, Event, Ingest};
+use crate::identity::{self, direct_conv_id, normalize_relay, DeviceCert, DeviceList, MailboxAddress, PeerAddress, Seed};
+use crate::mls::{self, Applied, Decrypted, Device, DeviceChange, GroupMeta, LogRef, Provider};
 use crate::relay::{self, Frame, HttpTransport, Relay, Transport};
+
+mod devices;
+pub use devices::{DeviceInfo, DeviceStatus, LinkRequest};
+use devices::{own_ik, own_list, ready, OwnInfo, Spare};
 
 const MIN: i64 = 60_000;
 const DAY: i64 = 24 * 60 * MIN;
 const MESSAGE_TTL: i64 = 14 * DAY;
 const INVITE_TTL: i64 = 7 * DAY;
 const LOG_POLL: i64 = 15 * MIN;
+/// Separación mínima entre lecturas del log provocadas por avisos.
+const HINT_WAIT: i64 = 10_000;
 const ROTATE_AFTER: i64 = 7 * DAY;
 /// Los destinos de la pasarela caducan a los 60 días.
 const PUSH_RENEW: i64 = 30 * DAY;
@@ -69,6 +75,8 @@ impl Options {
 
 pub struct Profile {
     pub display_name: String,
+    /// Nombre de este dispositivo. Solo lo ven los propios.
+    pub device_name: String,
     pub relay_url: String,
     pub access_code: Option<String>,
 }
@@ -120,6 +128,14 @@ pub struct MessageView {
     pub at: i64,
     /// Para pedir la página anterior.
     pub cursor: String,
+    /// Aviso del sistema en lugar de un mensaje.
+    pub notice: Option<Notice>,
+}
+/// Cambio en los dispositivos del contacto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    DeviceAdded,
+    DeviceRemoved,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncomingMessage {
@@ -130,6 +146,7 @@ pub struct IncomingMessage {
 pub enum Change {
     Conversations,
     Messages(Id32),
+    Devices,
 }
 #[derive(Default, Debug)]
 pub struct SyncSummary {
@@ -161,19 +178,25 @@ struct Invite {
     expires_at: i64,
 }
 #[derive(Serialize, Deserialize)]
-struct PeerAddress {
-    device_id: Id16,
-    user_id: Id32,
-    address: MailboxAddress,
-}
-#[derive(Serialize, Deserialize)]
 struct Welcome {
     v: u8,
     #[serde(with = "serde_bytes")]
     welcome: Vec<u8>,
     name: String,
     peers: Vec<PeerAddress>,
+    /// Una por usuario del grupo.
     device_lists: Vec<Signed>,
+    /// Solo cuando el destinatario es un dispositivo propio.
+    own: Option<OwnInfo>,
+}
+
+/// Miembros a los que se envía un evento.
+#[derive(Clone, Copy)]
+enum To<'a> {
+    All,
+    /// Sin los dispositivos propios.
+    Contact,
+    Device(&'a Id16),
 }
 
 // ---- Motor ----
@@ -196,7 +219,7 @@ struct Me {
     list: Vec<u8>,
     name: String,
     relay_url: String,
-    access_code: Option<String>,
+    revoked: bool,
 }
 
 struct Group {
@@ -223,8 +246,8 @@ impl Group {
 
 fn me(c: &Connection) -> Result<Me> {
     c.query_row(
-        "SELECT user_id, device_id, dk_pub, device_cert, device_list, display_name, relay_url, access_code
-         FROM local_device",
+        "SELECT user_id, device_id, dk_pub, device_cert, device_list, display_name, relay_url,
+                revoked_at IS NOT NULL FROM local_device",
         [],
         |r| {
             Ok(Me {
@@ -235,7 +258,7 @@ fn me(c: &Connection) -> Result<Me> {
                 list: r.get(4)?,
                 name: r.get(5)?,
                 relay_url: r.get(6)?,
-                access_code: r.get(7)?,
+                revoked: r.get(7)?,
             })
         },
     )
@@ -274,14 +297,13 @@ impl Engine {
         path: &Path, key: &[u8; 32], profile: Profile, phrase: Option<&str>, o: Options,
     ) -> Result<(Arc<Self>, Zeroizing<String>)> {
         check_name(&profile.display_name)?;
+        check_name(&profile.device_name)?;
         let relay_url = normalize_relay(&profile.relay_url, o.allow_insecure)?;
         let seed = phrase.map_or_else(|| Ok(Seed::generate()), Seed::parse)?;
         let e = Self::build(path, key, o)?;
         let now = e.now();
         e.tx(|t| {
-            if t.query_row("SELECT EXISTS (SELECT 1 FROM local_device)", [], |r| r.get(0))? {
-                return Err(CoreError::Invalid("la base ya tiene una identidad"));
-            }
+            devices::check_unused(t)?;
             let ik = seed.identity_key();
             let ik_pub = Id32(ik.verifying_key().to_bytes());
             let device_id = Id16::random();
@@ -292,12 +314,17 @@ impl Engine {
             let (_, recovery_pub) = env::keypair(&*seed.recovery_ikm())?;
             t.execute(
                 "INSERT INTO local_device (singleton, user_id, device_id, dk_pub, device_cert, device_list, ik_priv,
-                     recovery_pub, display_name, relay_url, access_code, last_hlc, created_at)
-                 VALUES (1,?,?,?,?,?,?,?,?,?,?,'0',?)",
+                     recovery_pub, display_name, relay_url, access_code, last_hlc, created_at, device_name)
+                 VALUES (1,?,?,?,?,?,?,?,?,?,?,'0',?,?)",
                 params![
                     identity::user_id(&ik_pub), device_id, dk_pub, cert, list, &ik.to_bytes()[..], recovery_pub,
-                    profile.display_name.trim(), relay_url, profile.access_code, now
+                    profile.display_name.trim(), relay_url, profile.access_code, now,
+                    profile.device_name.trim()
                 ],
+            )?;
+            t.execute(
+                "INSERT INTO own_devices (device_id, name, added_at) VALUES (?,?,?)",
+                params![device_id, profile.device_name.trim(), now],
             )?;
             Ok(())
         })?;
@@ -309,7 +336,7 @@ impl Engine {
             return Err(CoreError::NotFound);
         }
         let e = Self::build(path, key, o)?;
-        e.read(me)?;
+        e.status()?; // `NotFound` si está vacía.
         Ok(e)
     }
 
@@ -364,11 +391,11 @@ impl Engine {
 
     // ---- Contactos ----
 
-    fn new_mailbox(&self, t: &Connection, me: &Me, group: Option<&Id32>, kp_ref: Option<&[u8]>) -> Result<MailboxAddress> {
+    fn new_mailbox(&self, t: &Connection, relay_url: &str, group: Option<&Id32>, kp_ref: Option<&[u8]>) -> Result<MailboxAddress> {
         let bk = SigningKey::from_bytes(&Zeroizing::new(random()));
         let (ek, ek_pub) = env::keypair(&*Zeroizing::new(random::<32>()))?;
         let a = MailboxAddress {
-            relay_url: me.relay_url.clone(),
+            relay_url: relay_url.into(),
             mailbox_id: hash("mx/box/v1", bk.verifying_key().as_bytes()),
             send_token: Id32::random(),
             ek_pub,
@@ -387,18 +414,17 @@ impl Engine {
     pub async fn create_invite(&self) -> Result<String> {
         let now = self.now();
         let (uri, id) = self.tx(|t| {
-            let me = me(t)?;
+            let me = ready(t)?;
             let p = Provider::new(t);
             let d = Device::load(&p, &me.dk_pub, me.cert.clone())?;
             let (key_package, kp_ref) = mls::key_package(&p, &d, now, (INVITE_TTL / DAY) as u64)?;
-            let mailbox_address = self.new_mailbox(t, &me, None, Some(&kp_ref))?;
+            let mailbox_address = self.new_mailbox(t, &me.relay_url, None, Some(&kp_ref))?;
             let id = mailbox_address.mailbox_id;
-            let cert = DeviceCert::verify(&decode(&me.cert)?)?;
             let inv = Invite {
                 v: 1,
                 invite_id: Id16::random(),
+                ik_pub: own_ik(&me)?,
                 name: me.name,
-                ik_pub: cert.ik_pub,
                 device_list: decode(&me.list)?,
                 bundle: Bundle { key_package, mailbox_address },
                 expires_at: now + INVITE_TTL,
@@ -428,7 +454,7 @@ impl Engine {
         check_name(&inv.name)?;
         inv.bundle.mailbox_address.check(self.allow_insecure)?;
         let conv = self.tx(|t| {
-            let me = me(t)?;
+            let me = ready(t)?;
             let p = Provider::new(t);
             let (kp, cert) = mls::parse_key_package(&p, &inv.bundle.key_package, now)?;
             s.check(&cert.dk_pub, INVITE)?;
@@ -436,31 +462,20 @@ impl Engine {
                 return Err(bad());
             }
             let conv = direct_conv_id(&me.user_id, &cert.user_id);
-            upsert_contact(t, &conv, &cert, &inv.device_list, &inv.name, "accepted")?;
+            if upsert_contact(t, &conv, &cert, &inv.device_list, &inv.name, "accepted")? {
+                self.touch_contact(t, &cert.user_id, "state_stamp")?;
+            }
             if Group::active(t, &conv)?.is_some() {
                 return Ok(conv); // Ya podemos hablar: la invitación no hace falta.
             }
-            let d = Device::load(&p, &me.dk_pub, me.cert.clone())?;
             let mut admins = vec![me.user_id, cert.user_id];
             admins.sort();
-            let log = LogRef { relay_url: me.relay_url.clone(), log_id: Id32::random(), read_token: Id32::random() };
-            let meta = GroupMeta { v: 1, conv_id: conv, kind: "direct".into(), admins, log: log.clone() };
-            let made = mls::create_group(&p, &d, &meta, kp, now)?;
-            let gid = mls::group_id(&made.group)?;
-            let write_pk = Id32(mls::write_key(&p, &made.group)?.verifying_key().to_bytes());
-            let init = relay::log_init(&log.log_id, made.group.epoch().as_u64(), &write_pk, &log.read_token);
-            insert_group(t, &gid, &conv, &log, Some(&init), now)?;
-            let own = self.new_mailbox(t, &me, Some(&gid), None)?;
-            let peer = &inv.bundle.mailbox_address;
-            put_peer(t, &gid, &cert.device_id, &cert.user_id, peer, "")?;
-            let w = Welcome {
-                v: 1,
-                welcome: made.welcome,
-                name: me.name.clone(),
-                peers: vec![PeerAddress { device_id: me.device_id, user_id: me.user_id, address: own }],
-                device_lists: vec![decode(&me.list)?],
-            };
-            enqueue(t, peer, env::WELCOME, encode(&w), None, false, now)?;
+            let to = PeerAddress { device_id: cert.device_id, user_id: cert.user_id, address: inv.bundle.mailbox_address.clone() };
+            // Los demás dispositivos propios entran desde el principio.
+            let others: Vec<_> = own_list(&me)?.devices.into_iter().filter(|d| *d != me.device_id).collect();
+            let spares = self.take_spares(t, &me, &others)?;
+            let lists = vec![decode(&me.list)?, inv.device_list.clone()];
+            self.create_group(t, &me, &conv, "direct", admins, lists, spares, Some((to, kp)))?;
             Ok(conv)
         })?;
         self.changed(Change::Conversations);
@@ -468,73 +483,115 @@ impl Engine {
         Ok(conv)
     }
 
+    /// Crea un grupo MLS, su log y su buzón, y envía los Welcomes.
+    #[allow(clippy::too_many_arguments)]
+    fn create_group(
+        &self, t: &Connection, me: &Me, conv: &Id32, kind: &str, admins: Vec<Id32>, lists: Vec<Signed>,
+        siblings: Vec<Spare>, peer: Option<(PeerAddress, openmls::prelude::KeyPackage)>,
+    ) -> Result<()> {
+        let now = self.now();
+        let p = Provider::new(t);
+        let d = Device::load(&p, &me.dk_pub, me.cert.clone())?;
+        let log = LogRef { relay_url: me.relay_url.clone(), log_id: Id32::random(), read_token: Id32::random() };
+        let meta = GroupMeta { v: 1, conv_id: *conv, kind: kind.into(), admins, log: log.clone() };
+        let (mut to, mut kps): (Vec<_>, Vec<_>) = peer.into_iter().unzip();
+        for s in siblings {
+            t.execute("DELETE FROM sibling_kps WHERE id = ?", [s.id])?;
+            to.push(s.to);
+            kps.push(s.kp);
+        }
+        let made = mls::create_group(&p, &d, &meta, kps, now)?;
+        let gid = mls::group_id(&made.group)?;
+        let write_pk = Id32(mls::write_key(&p, &made.group)?.verifying_key().to_bytes());
+        let init = relay::log_init(&log.log_id, made.group.epoch().as_u64(), &write_pk, &log.read_token);
+        insert_group(t, &gid, conv, &log, Some(&init), now)?;
+        for l in &lists {
+            put_list(t, &gid, &l.peek::<DeviceList>()?.user_id, &encode(l))?;
+        }
+        self.new_mailbox(t, &me.relay_url, Some(&gid), None)?;
+        let g = Group::get(t, &gid)?;
+        for a in &to {
+            put_peer(t, &g, a)?;
+        }
+        self.send_welcome(t, me, &g, &made.welcome, &to)
+    }
+
+    fn send_welcome(&self, t: &Connection, me: &Me, g: &Group, welcome: &[u8], to: &[PeerAddress]) -> Result<()> {
+        let mut peers = rows(t, "SELECT device_id, user_id, address FROM peer_mailboxes WHERE group_id = ?", [g.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, Vec<u8>>(2)?))
+        })?
+        .into_iter()
+        .map(|(device_id, user_id, a)| Ok(PeerAddress { device_id, user_id, address: decode(&a)? }))
+        .collect::<Result<Vec<_>>>()?;
+        peers.push(PeerAddress { device_id: me.device_id, user_id: me.user_id, address: devices::group_address(t, &g.id)? });
+        let device_lists: Vec<Signed> = lists(t, &g.id)?.into_values().collect();
+        for a in to {
+            let own = if a.user_id == me.user_id { Some(self.own_info(t, &g.conv)?) } else { None };
+            let w = Welcome {
+                v: 1,
+                welcome: welcome.into(),
+                name: me.name.clone(),
+                peers: peers.clone(),
+                device_lists: device_lists.clone(),
+                own,
+            };
+            enqueue(t, &a.address, env::WELCOME, encode(&w), None, a.user_id == me.user_id, self.now())?;
+        }
+        Ok(())
+    }
+
     /// Acepta una solicitud recibida. Sustituye el buzón de la invitación,
     /// cuya dirección pudo ver quien transportó el enlace.
     pub fn accept_contact(&self, conv: Id32) -> Result<()> {
-        let now = self.now();
+        self.set_contact_state(conv, "accepted")
+    }
+
+    /// Deja de recibir de este contacto. No se le notifica.
+    pub fn block_contact(&self, conv: Id32) -> Result<()> {
+        self.set_contact_state(conv, "blocked")
+    }
+
+    fn set_contact_state(&self, conv: Id32, state: &str) -> Result<()> {
         self.tx(|t| {
-            let n = t.execute(
-                "UPDATE contacts SET state = 'accepted' WHERE state <> 'accepted'
-                 AND user_id = (SELECT peer_user FROM conversations WHERE conv_id = ?)",
-                [conv],
-            )?;
-            if n == 0 {
-                return Ok(());
-            }
-            t.execute(
-                "INSERT OR IGNORE INTO pending_receipts (conv_id, event_id, state)
-                 SELECT conv_id, event_id, 1 FROM messages WHERE conv_id = ? AND status = 'received'",
-                [conv],
-            )?;
-            let me = me(t)?;
-            let Some(g) = Group::active(t, &conv)? else { return Ok(()) };
-            t.execute(
-                "UPDATE own_mailboxes SET retire_at = ? WHERE group_id = ? AND retire_at IS NULL",
-                params![now + MESSAGE_TTL, g.id],
-            )?;
-            let a = self.new_mailbox(t, &me, Some(&g.id), None)?;
-            self.emit(t, &conv, events::ADDRESS, events::body(&a))?;
-            Ok(())
+            let user: Option<Id32> = t
+                .query_row(
+                    "UPDATE contacts SET state = ?1 WHERE state <> ?1
+                     AND user_id = (SELECT peer_user FROM conversations WHERE conv_id = ?2) RETURNING user_id",
+                    params![state, conv],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(user) = user else { return Ok(()) };
+            self.on_state(t, &conv, state)?;
+            self.touch_contact(t, &user, "state_stamp")
         })?;
         self.changed(Change::Conversations);
         self.kick.notify_one();
         Ok(())
     }
 
-    /// Deja de recibir de este contacto. No se le notifica.
-    pub fn block_contact(&self, conv: Id32) -> Result<()> {
-        self.tx(|t| {
-            t.execute(
-                "UPDATE contacts SET state = 'blocked'
-                 WHERE user_id = (SELECT peer_user FROM conversations WHERE conv_id = ?)",
-                [conv],
-            )?;
-            t.execute("DELETE FROM pending_receipts WHERE conv_id = ?", [conv])?;
-            Ok(())
-        })?;
-        self.changed(Change::Conversations);
-        Ok(())
-    }
-
     /// Código que ambas personas deben comparar por otro medio.
     pub fn safety_code(&self, conv: Id32) -> Result<String> {
         self.read(|c| {
-            let mine = DeviceCert::verify(&decode(&me(c)?.cert)?)?.ik_pub;
-            Ok(identity::safety_code(&mine, &contact_key(c, &conv)?))
+            Ok(identity::safety_code(&own_ik(&me(c)?)?, &contact_key(c, &conv)?))
         })
     }
 
     pub fn mark_verified(&self, conv: Id32, verified: bool) -> Result<()> {
         let at = verified.then(|| self.now());
         self.tx(|t| {
-            t.execute(
-                "UPDATE contacts SET verified_at = ?
-                 WHERE user_id = (SELECT peer_user FROM conversations WHERE conv_id = ?)",
-                params![at, conv],
-            )?;
-            Ok(())
+            let user: Option<Id32> = t
+                .query_row(
+                    "UPDATE contacts SET verified_at = ?
+                     WHERE user_id = (SELECT peer_user FROM conversations WHERE conv_id = ?) RETURNING user_id",
+                    params![at, conv],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            self.touch_contact(t, &user.ok_or(CoreError::NotFound)?, "verified_stamp")
         })?;
         self.changed(Change::Conversations);
+        self.kick.notify_one();
         Ok(())
     }
 
@@ -578,13 +635,17 @@ impl Engine {
             let me = me(c)?.user_id;
             rows(
                 c,
-                "SELECT event_id, author_user, text, edited, status, at, order_key FROM messages
-                 WHERE conv_id = ? AND order_key < ? ORDER BY order_key DESC LIMIT ?",
+                "SELECT * FROM (SELECT event_id, author_user, text, edited, status, at, order_key, NULL FROM messages
+                     WHERE conv_id = ?1 AND order_key < ?2 ORDER BY order_key DESC LIMIT ?3)
+                 UNION ALL
+                 SELECT * FROM (SELECT notice_id, x'', NULL, 0, 'received', at, order_key, kind FROM notices
+                     WHERE conv_id = ?1 AND order_key < ?2 ORDER BY order_key DESC LIMIT ?3)
+                 ORDER BY 7 DESC LIMIT ?3",
                 params![conv, before.unwrap_or("~"), limit],
                 |r| {
                     Ok(MessageView {
                         event_id: r.get(0)?,
-                        own: r.get::<_, Id32>(1)? == me,
+                        own: r.get::<_, Vec<u8>>(1)? == me.0,
                         text: r.get(2)?,
                         edited: r.get(3)?,
                         status: match &*r.get::<_, String>(4)? {
@@ -597,6 +658,10 @@ impl Engine {
                         },
                         at: r.get(5)?,
                         cursor: r.get(6)?,
+                        notice: r.get::<_, Option<String>>(7)?.map(|k| match &*k {
+                            "device_added" => Notice::DeviceAdded,
+                            _ => Notice::DeviceRemoved,
+                        }),
                     })
                 },
             )
@@ -633,6 +698,7 @@ impl Engine {
 
     fn publish(&self, conv: Id32, kind: &str, body: Option<Vec<u8>>) -> Result<Id16> {
         let id = self.tx(|t| {
+            ready(t)?;
             let state: Option<String> = t
                 .query_row(
                     "SELECT k.state FROM conversations v JOIN contacts k ON k.user_id = v.peer_user WHERE v.conv_id = ?",
@@ -659,10 +725,11 @@ impl Engine {
             let new = "SELECT m.event_id FROM messages m JOIN conversations v USING (conv_id)
                        JOIN contacts k ON k.user_id = v.peer_user
                        WHERE m.conv_id = ? AND m.status = 'received' AND k.state = 'accepted' AND NOT EXISTS
-                       (SELECT 1 FROM receipts r WHERE r.event_id = m.event_id AND r.device_id = ?)";
-            for id in rows(t, new, params![conv, me.device_id], |r| r.get::<_, Id16>(0))? {
+                       (SELECT 1 FROM receipts r WHERE r.event_id = m.event_id AND r.user_id = ? AND r.state = 2)";
+            for id in rows(t, new, params![conv, me.user_id], |r| r.get::<_, Id16>(0))? {
                 t.execute(
-                    "INSERT INTO receipts (event_id, device_id, user_id, state, at) VALUES (?,?,?,2,?)",
+                    "INSERT INTO receipts (event_id, device_id, user_id, state, at) VALUES (?,?,?,2,?)
+                     ON CONFLICT DO UPDATE SET state = 2",
                     params![id, me.device_id, me.user_id, now],
                 )?;
                 queue_receipt(t, &conv, &id, 2)?;
@@ -687,9 +754,12 @@ impl Engine {
                 )
                 .optional()?
                 .ok_or(CoreError::NotFound)?;
-            let e = events::own_event(t, &conv, &me.device_id, seq as u64)?.ok_or(CoreError::NotFound)?;
+            // Solo su autor puede volver a cifrarlo.
+            let e = events::own_event(t, &conv, &me.device_id, seq as u64)?
+                .filter(|e| e.event_id == id)
+                .ok_or(CoreError::Invalid("lo envió otro de tus dispositivos"))?;
             t.execute("UPDATE messages SET status = 'pending', at = ? WHERE event_id = ?", params![self.now(), id])?;
-            self.encrypt_and_queue(t, &e, None)?;
+            self.encrypt_and_queue(t, &e, To::All)?;
             Ok(conv)
         })?;
         self.changed(Change::Messages(conv));
@@ -699,10 +769,10 @@ impl Engine {
 
     /// Crea un evento propio, lo guarda si es durable y encola su envío.
     fn emit(&self, t: &Connection, conv: &Id32, kind: &str, body: Option<Vec<u8>>) -> Result<Id16> {
-        self.emit_to(t, conv, kind, body, None)
+        self.emit_to(t, conv, kind, body, To::All)
     }
 
-    fn emit_to(&self, t: &Connection, conv: &Id32, kind: &str, body: Option<Vec<u8>>, only: Option<&Id16>) -> Result<Id16> {
+    fn emit_to(&self, t: &Connection, conv: &Id32, kind: &str, body: Option<Vec<u8>>, to: To) -> Result<Id16> {
         let (me, now) = (me(t)?, self.now());
         let durable = !events::is_ephemeral(kind);
         let device_seq = if durable {
@@ -726,26 +796,46 @@ impl Engine {
             body,
         };
         if durable {
-            events::ingest(t, &e, true, now)?;
+            events::ingest(t, &e, Author::ThisDevice, now)?;
         }
-        self.encrypt_and_queue(t, &e, only)?;
+        self.encrypt_and_queue(t, &e, to)?;
         Ok(e.event_id)
     }
 
-    fn encrypt_and_queue(&self, t: &Connection, e: &Event, only: Option<&Id16>) -> Result<()> {
+    fn encrypt_and_queue(&self, t: &Connection, e: &Event, to: To) -> Result<()> {
         let me = me(t)?;
         let g = Group::active(t, &e.conv_id)?.ok_or(CoreError::Invalid("la conversación necesita otra invitación"))?;
         let p = Provider::new(t);
         let d = Device::load(&p, &me.dk_pub, me.cert)?;
         let ct = mls::encrypt(&p, &d, &mut mls::load(&p, &g.id)?, &encode(e))?;
-        let peers = rows(t, "SELECT device_id, address FROM peer_mailboxes WHERE group_id = ?", [g.id], |r| {
-            Ok((r.get::<_, Id16>(0)?, r.get::<_, Vec<u8>>(1)?))
+        let peers = rows(t, "SELECT device_id, user_id, address FROM peer_mailboxes WHERE group_id = ?", [g.id], |r| {
+            Ok((r.get::<_, Id16>(0)?, r.get::<_, Id32>(1)?, r.get::<_, Vec<u8>>(2)?))
         })?;
-        for (dev, addr) in peers {
-            if only.is_none_or(|o| *o == dev) {
-                let is_text = e.kind == events::TEXT;
-                enqueue(t, &decode(&addr)?, env::MLS, ct.clone(), is_text.then_some(&e.event_id), !is_text, self.now())?;
+        // Un dispositivo ya excluido puede seguir en el grupo hasta el
+        // próximo commit, pero no se le envía nada más.
+        let mine = decode::<Signed>(&me.list)?.peek::<DeviceList>()?.devices;
+        let theirs: Option<Vec<u8>> = t
+            .query_row(
+                "SELECT k.device_list FROM conversations v JOIN contacts k ON k.user_id = v.peer_user WHERE v.conv_id = ?",
+                [e.conv_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let theirs = match theirs {
+            Some(l) => decode::<Signed>(&l)?.peek::<DeviceList>()?.devices,
+            None => vec![],
+        };
+        for (dev, user, addr) in peers {
+            let own = user == me.user_id;
+            if !(if own { &mine } else { &theirs }).contains(&dev)
+                || matches!(to, To::Contact) && own
+                || matches!(to, To::Device(d) if *d != dev)
+            {
+                continue;
             }
+            // Los dispositivos propios no se despiertan por lo que escribimos.
+            let is_text = e.kind == events::TEXT && !own;
+            enqueue(t, &decode(&addr)?, env::MLS, ct.clone(), is_text.then_some(&e.event_id), !is_text, self.now())?;
         }
         Ok(())
     }
@@ -775,19 +865,26 @@ impl Engine {
         self.sweep()?;
         self.register(net).await?;
         s.soft(self.create_logs(net).await)?;
+        self.reconcile()?;
         self.schedule_rotations()?;
         s.soft(self.sync_logs(net).await)?;
         if fetch {
             s.soft(self.fetch(net).await)?;
         }
         self.process(&mut s)?;
-        // Lo recibido puede exigir leer el log y desbloquear más mensajes.
+        // Lo recibido puede exigir publicar o leer commits y desbloquear más mensajes.
+        self.reconcile()?;
+        s.soft(self.create_logs(net).await)?;
         s.soft(self.sync_logs(net).await)?;
         self.process(&mut s)?;
+        self.register(net).await?;
         self.queue_control()?;
         s.soft(self.flush(net).await)?;
         s.soft(self.register_push(net).await)?;
         s.soft(self.retire(net).await)?;
+        if self.reconcile()? {
+            self.kick.notify_one(); // Otro commit se adelantó: repetir ya.
+        }
         s.queued = self.read(|c| Ok(c.query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))?))?;
         s.incomplete |= s.queued > 0
             || self.read(|c| {
@@ -803,6 +900,13 @@ impl Engine {
             t.execute("DELETE FROM outbox WHERE expires_at <= ?", [now])?;
             t.execute("DELETE FROM inbound_raw WHERE received_at <= ?", [now - 30 * DAY])?;
             t.execute("DELETE FROM seen_blobs WHERE at <= ?", [now - 30 * DAY])?;
+            t.execute("DELETE FROM early_receipts WHERE at <= ?", [now - 30 * DAY])?;
+            // Ya cumplieron su función y nadie los volverá a pedir.
+            t.execute(
+                "UPDATE events SET body = NULL WHERE body IS NOT NULL AND received_at <= ?
+                 AND conv_id IN (SELECT conv_id FROM conversations WHERE conv_type = 'self_sync')",
+                [now - MESSAGE_TTL],
+            )?;
             t.execute(
                 "UPDATE messages SET status = 'expired' WHERE status IN ('pending','sent') AND at <= ?",
                 [now - MESSAGE_TTL],
@@ -832,7 +936,7 @@ impl Engine {
 
     /// Da de alta los buzones nuevos. Un fallo de red solo lo aplaza.
     async fn register(&self, net: &mut Relay) -> Result<()> {
-        let code = self.read(me)?.access_code;
+        let code = self.read(devices::home)?.1;
         let pending = self.read(|c| {
             rows(c, "SELECT mailbox_id, relay_url, send_token FROM own_mailboxes WHERE registered = 0", [], |r| {
                 Ok((r.get::<_, Id32>(0)?, r.get::<_, String>(1)?, r.get::<_, Id32>(2)?))
@@ -846,7 +950,7 @@ impl Engine {
             match done {
                 Ok(()) => self.tx(|t| {
                     t.execute("UPDATE own_mailboxes SET registered = 1, push_version = 0 WHERE mailbox_id = ?", [id])?;
-                    Ok(())
+                    self.announce_mailbox(t, &id)
                 })?,
                 Err(e) if is_soft(&e) => {
                     if matches!(e, CoreError::Relay(401)) {
@@ -951,7 +1055,7 @@ impl Engine {
     }
 
     async fn create_logs(&self, net: &mut Relay) -> Result<()> {
-        let me = self.read(me)?;
+        let code = self.read(devices::home)?.1;
         let pending = self.read(|c| {
             rows(c, "SELECT group_id, log_relay_url, log_init FROM groups WHERE log_init IS NOT NULL", [], |r| {
                 Ok((r.get::<_, Id32>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?))
@@ -967,7 +1071,7 @@ impl Engine {
                 }
             };
             // 409: el alta llegó antes y el log ya avanzó.
-            match net.create_log(&url, &sess, init, me.access_code.as_deref()).await {
+            match net.create_log(&url, &sess, init, code.as_deref()).await {
                 Ok(()) | Err(CoreError::Relay(409)) => self.tx(|t| {
                     t.execute("UPDATE groups SET log_init = NULL WHERE group_id = ?", [gid])?;
                     Ok(())
@@ -1027,7 +1131,7 @@ impl Engine {
         for (g, epoch, body) in due {
             if let (Some(epoch), Some(body)) = (epoch, body) {
                 match net.append_log(&g.log_url, &g.log_id, epoch as u64, body).await {
-                    Ok(200 | 201) => self.tx(|t| merge_own_commit(t, &g, now))?,
+                    Ok(200 | 201) => self.tx(|t| self.merge_own_commit(t, &g))?,
                     Ok(403 | 409) => {} // Otro commit ganó: se resuelve al leer.
                     Ok(404) => {
                         self.set_state(&g, "needs_rejoin")?;
@@ -1074,6 +1178,9 @@ impl Engine {
                     Err(err) if is_content_error(&err) => return self.set_state(g, "broken"),
                     r => r?,
                 }
+                if self.read(|c| Ok(me(c)?.revoked))? {
+                    return Ok(());
+                }
             }
         }
     }
@@ -1087,15 +1194,38 @@ impl Engine {
             )
             .optional()?;
         if own.as_deref() == Some(&*e.data) {
-            return merge_own_commit(t, g, self.now()); // Se perdió la respuesta.
+            return self.merge_own_commit(t, g); // Se perdió la respuesta.
         }
         let p = Provider::new(t);
         let mut m = mls::load(&p, &g.id)?;
         if own.is_some() {
             mls::discard_own(&p, &mut m)?;
             t.execute("DELETE FROM pending_commits WHERE group_id = ?", [g.id])?;
+            t.execute("UPDATE sibling_kps SET reserved_by = NULL WHERE reserved_by = ?", [g.id])?;
         }
-        mls::apply_entry(&p, &mut m, &g.log_id, &e.data, &e.next_write_pk)
+        match mls::apply_entry(&p, &mut m, &g.log_id, &e.data, &e.next_write_pk, &lists(t, &g.id)?)? {
+            Some(a) => self.on_devices_changed(t, g, &a),
+            None => Ok(()),
+        }
+    }
+
+    fn merge_own_commit(&self, t: &Connection, g: &Group) -> Result<()> {
+        let (p, now) = (Provider::new(t), self.now());
+        mls::merge_own(&p, &mut mls::load(&p, &g.id)?)?;
+        let (change, welcome): (Option<Vec<u8>>, Option<Vec<u8>>) = t.query_row(
+            "DELETE FROM pending_commits WHERE group_id = ? RETURNING change, welcome",
+            [g.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        t.execute("UPDATE groups SET own_update_at = ? WHERE group_id = ?", params![now, g.id])?;
+        // Antes de los efectos: los nuevos miembros no necesitan este aviso.
+        for a in rows(t, "SELECT address FROM peer_mailboxes WHERE group_id = ?", [g.id], |r| r.get::<_, Vec<u8>>(0))? {
+            enqueue(t, &decode(&a)?, env::LOG_HINT, vec![], None, true, now)?;
+        }
+        match change {
+            Some(c) => self.after_own_commit(t, g, &c, welcome),
+            None => Ok(()),
+        }
     }
 
     fn set_state(&self, g: &Group, state: &str) -> Result<()> {
@@ -1212,8 +1342,8 @@ impl Engine {
         let waiting = self.read(|c| {
             rows(
                 c,
-                "SELECT i.id, i.wait_epoch, b.group_id FROM inbound_raw i JOIN own_mailboxes b USING (mailbox_id)
-                 WHERE i.wait_epoch IS NOT NULL AND b.group_id IS NOT NULL",
+                "SELECT i.id, i.wait_epoch, g.group_id FROM inbound_raw i JOIN own_mailboxes b USING (mailbox_id)
+                 JOIN groups g ON g.group_id = coalesce(b.group_id, i.wait_group) WHERE i.wait_epoch IS NOT NULL",
                 [],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Id32>(2)?)),
             )
@@ -1237,25 +1367,35 @@ impl Engine {
     }
 
     fn process_one(&self, t: &Connection, id: i64) -> Result<Option<IncomingMessage>> {
-        let (mailbox, sealed, ek, gid): (Id32, Vec<u8>, Vec<u8>, Option<Id32>) = t.query_row(
-            "SELECT b.mailbox_id, i.envelope, b.ek_priv, b.group_id
+        let (mailbox, sealed, ek, mut gid, lobby): (Id32, Vec<u8>, Vec<u8>, Option<Id32>, bool) = t.query_row(
+            "SELECT b.mailbox_id, i.envelope, b.ek_priv, b.group_id, b.lobby
              FROM inbound_raw i JOIN own_mailboxes b USING (mailbox_id) WHERE i.id = ?",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         let pl = env::open(&Zeroizing::new(ek), &mailbox, &sealed)?;
         let mut incoming = None;
+        if lobby && pl.kind == env::MLS {
+            // Hasta conocer su buzón definitivo, los demás escriben aquí.
+            let g = mls::message_group(&pl.body)?;
+            t.execute("UPDATE inbound_raw SET wait_group = ? WHERE id = ?", params![g, id])?;
+            gid = t.query_row("SELECT group_id FROM groups WHERE group_id = ?", [g], |r| r.get(0)).optional()?;
+        }
         match (&*pl.kind, gid) {
-            (env::WELCOME, None) => self.on_welcome(t, &mailbox, &pl.body)?,
+            (env::WELCOME, None) => self.on_welcome(t, &mailbox, lobby, &pl.body)?,
+            (env::LINK, None) if lobby => self.on_link(t, &pl.body)?,
             (env::MLS, None) => {
                 t.execute("UPDATE inbound_raw SET wait_epoch = ? WHERE id = ?", params![WAIT_WELCOME, id])?;
                 return Ok(None);
             }
-            (env::LOG_HINT, Some(gid)) => {
-                // Sin autenticar: como máximo provoca una lectura por minuto.
+            (env::LOG_HINT, gid) if gid.is_some() || lobby => {
+                // Sin autenticar: provoca como mucho una lectura inmediata y
+                // otra diez segundos después de la anterior.
+                let now = self.now();
                 t.execute(
-                    "UPDATE groups SET log_checked_at = 0 WHERE group_id = ? AND log_checked_at <= ?",
-                    params![gid, self.now() - MIN],
+                    "UPDATE groups SET log_checked_at = CASE WHEN log_checked_at <= ?2 THEN 0 ELSE log_checked_at - ?3 END
+                     WHERE group_id = coalesce(?1, group_id)",
+                    params![gid, now - HINT_WAIT, LOG_POLL - HINT_WAIT],
                 )?;
             }
             (env::MLS, Some(gid)) => {
@@ -1279,46 +1419,94 @@ impl Engine {
         Ok(incoming)
     }
 
-    fn on_welcome(&self, t: &Connection, mailbox: &Id32, body: &[u8]) -> Result<()> {
+    fn on_welcome(&self, t: &Connection, mailbox: &Id32, lobby: bool, body: &[u8]) -> Result<()> {
         let bad = || CoreError::Invalid("welcome");
         let w: Welcome = decode(body)?;
         check_name(&w.name)?;
-        let me = me(t)?;
+        let me = ready(t)?;
         let p = Provider::new(t);
-        let g = mls::join(&p, &w.welcome)?;
+        let (g, sender) = mls::join(&p, &w.welcome)?;
         let meta = mls::meta(&g)?;
-        let members = mls::members(&g)?;
-        // Exactamente dos: este dispositivo y el de quien invita.
-        let [a, b] = &members[..] else { return Err(bad()) };
-        let peer = if a.device_id == me.device_id { b } else { a };
-        let mut admins = vec![me.user_id, peer.user_id];
-        admins.sort();
-        let conv = direct_conv_id(&me.user_id, &peer.user_id);
-        if w.v != 1
-            || peer.user_id == me.user_id
-            || peer.device_id == me.device_id
-            || meta.kind != "direct"
-            || meta.conv_id != conv
-            || meta.admins != admins
-            || normalize_relay(&meta.log.relay_url, self.allow_insecure)? != meta.log.relay_url
-        {
+        let from_sibling = sender.user_id == me.user_id;
+        if w.v != 1 || lobby != from_sibling || normalize_relay(&meta.log.relay_url, self.allow_insecure)? != meta.log.relay_url {
             return Err(bad());
         }
-        let ([list], [addr]) = (&w.device_lists[..], &w.peers[..]) else { return Err(bad()) };
-        if addr.device_id != peer.device_id || addr.user_id != peer.user_id {
+        // Cada hoja debe figurar en la lista de su usuario, y cada
+        // dispositivo salvo este debe tener una dirección.
+        let mut keys = BTreeMap::new();
+        let mut members = BTreeMap::new();
+        for c in mls::members(&g)? {
+            keys.insert(c.user_id, c.ik_pub);
+            if c.device_id != me.device_id && members.insert(c.device_id, c.user_id).is_some() {
+                return Err(bad());
+            }
+        }
+        let mut lists = BTreeMap::new();
+        for l in &w.device_lists {
+            let user = l.peek::<DeviceList>()?.user_id;
+            let list = DeviceList::verify(l, keys.get(&user).ok_or_else(bad)?)?;
+            if lists.insert(user, (l, list)).is_some() {
+                return Err(bad());
+            }
+        }
+        if lists.len() != keys.len() || members.iter().any(|(d, u)| !lists[u].1.devices.contains(d)) {
             return Err(bad());
         }
-        addr.address.check(self.allow_insecure)?;
-        upsert_contact(t, &conv, peer, list, &w.name, "requested")?;
+        let peers: BTreeMap<_, _> =
+            w.peers.iter().filter(|a| a.device_id != me.device_id).map(|a| (a.device_id, a.user_id)).collect();
+        if peers != members || w.peers.len() > members.len() + 1 {
+            return Err(bad());
+        }
+        for a in &w.peers {
+            a.address.check(self.allow_insecure)?;
+        }
+
+        let mut users: Vec<_> = keys.keys().copied().collect();
+        users.sort();
+        let peer = users.iter().find(|u| **u != me.user_id).copied();
+        let conv = match (&*meta.kind, peer) {
+            ("direct", Some(u)) if users.len() == 2 => direct_conv_id(&me.user_id, &u),
+            ("self_sync", None) => identity::self_conv_id(&me.user_id),
+            _ => return Err(bad()),
+        };
+        if meta.conv_id != conv || meta.admins != users || !users.contains(&me.user_id) {
+            return Err(bad());
+        }
+        if from_sibling {
+            self.on_own_info(t, w.own.ok_or_else(bad)?, lists[&me.user_id].0, peer.as_ref())?;
+        } else {
+            let state = "requested";
+            if upsert_contact(t, &conv, &sender, lists[&sender.user_id].0, &w.name, state)? {
+                self.touch_contact(t, &sender.user_id, "state_stamp")?;
+            }
+        }
+        if peer.is_none() {
+            t.execute("INSERT OR IGNORE INTO conversations (conv_id, conv_type) VALUES (?, 'self_sync')", [conv])?;
+        }
         let gid = mls::group_id(&g)?;
         insert_group(t, &gid, &conv, &meta.log, None, self.now())?;
-        put_peer(t, &gid, &peer.device_id, &peer.user_id, &addr.address, "")?;
-        // El buzón de la invitación pasa a ser el de la conversación.
-        t.execute(
-            "UPDATE own_mailboxes SET group_id = ?, kp_ref = NULL, retire_at = NULL WHERE mailbox_id = ?",
-            params![gid, mailbox],
-        )?;
+        for (user, (l, _)) in &lists {
+            put_list(t, &gid, user, &encode(*l))?;
+        }
+        let group = Group::get(t, &gid)?;
+        for a in w.peers.iter().filter(|a| a.device_id != me.device_id) {
+            put_peer(t, &group, a)?;
+        }
+        if lobby {
+            devices::forget_used_spares(t)?;
+            self.replace_mailbox(t, &gid)?;
+            if peer.is_none() {
+                self.introduce(t, &me)?;
+            }
+        } else {
+            // El buzón de la invitación pasa a ser el de la conversación.
+            t.execute(
+                "UPDATE own_mailboxes SET group_id = ?, kp_ref = NULL, retire_at = NULL, from_invite = 1 WHERE mailbox_id = ?",
+                params![gid, mailbox],
+            )?;
+        }
         self.changed(Change::Conversations);
+        self.changed(Change::Devices);
         Ok(())
     }
 
@@ -1327,8 +1515,17 @@ impl Engine {
         if e.author_user != from.user_id || e.author_device != from.device_id || e.conv_id != g.conv {
             return Err(CoreError::Invalid("autor"));
         }
-        let state: String = t.query_row("SELECT state FROM contacts WHERE user_id = ?", [from.user_id], |r| r.get(0))?;
-        if state == "blocked" {
+        let own = from.user_id == me(t)?.user_id;
+        // Nulo en `self_sync`, que no tiene contacto.
+        let state: Option<String> = t
+            .query_row(
+                "SELECT k.state FROM conversations v JOIN contacts k ON k.user_id = v.peer_user WHERE v.conv_id = ?",
+                [g.conv],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let state = state.as_deref();
+        if state == Some("blocked") && !own {
             return Ok(None);
         }
         let now = self.now();
@@ -1337,24 +1534,53 @@ impl Engine {
                 return Err(CoreError::Invalid("evento"));
             }
             let body = e.body.as_deref().unwrap_or_default();
-            if e.kind == events::RECEIPT {
-                self.on_receipt(t, &e, &decode(body)?)?;
-            } else {
-                self.on_resend(t, &e, decode(body)?)?;
+            match &*e.kind {
+                events::RECEIPT => self.on_receipt(t, &e, &decode(body)?)?,
+                events::RESEND => self.on_resend(t, g, &e, decode(body)?)?,
+                _ => {
+                    let from = i64::try_from(decode::<events::SeqBase>(body)?.from).map_err(|_| CoreError::Invalid("evento"))?;
+                    t.execute(
+                        "DELETE FROM gaps WHERE conv_id = ? AND device_id = ? AND seq < ?",
+                        params![g.conv, e.author_device, from],
+                    )?;
+                }
             }
             return Ok(None);
         }
-        let new = events::ingest(t, &e, false, now)? == Ingest::New;
+        let new = events::ingest(t, &e, if own { Author::Sibling } else { Author::Peer }, now)? == Ingest::New;
+        if state.is_none() {
+            if new {
+                self.on_self_event(t, &e)?;
+            }
+            return Ok(None);
+        }
+        if new {
+            self.changed(Change::Messages(g.conv));
+        }
         if e.kind == events::ADDRESS && new {
             let a: MailboxAddress = decode(e.body.as_deref().unwrap_or_default())?;
             a.check(self.allow_insecure)?;
             let key: String = t.query_row("SELECT order_key FROM events WHERE event_id = ?", [e.event_id], |r| r.get(0))?;
-            put_peer(t, &g.id, &e.author_device, &e.author_user, &a, &key)?;
+            t.execute(
+                "UPDATE peer_mailboxes SET address = ?1, order_key = ?2 WHERE group_id = ?3 AND device_id = ?4 AND order_key < ?2",
+                params![encode(&a), key, g.id, e.author_device],
+            )?;
         }
         if e.kind != events::TEXT {
             return Ok(None);
         }
-        if state == "accepted" {
+        if new {
+            // Acuses que se adelantaron a este mensaje.
+            let sql = "DELETE FROM early_receipts WHERE event_id = ? AND conv_id = ? RETURNING device_id, user_id, state";
+            let early = rows(t, sql, params![e.event_id, g.conv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            for (device, user, state) in early {
+                self.apply_receipt(t, &g.conv, &e.event_id, &device, &user, state)?;
+            }
+        }
+        if own {
+            return Ok(None); // Lo escribimos nosotros en otro dispositivo.
+        }
+        if state == Some("accepted") {
             queue_receipt(t, &g.conv, &e.event_id, 1)?;
         }
         Ok(new.then_some(IncomingMessage { conv_id: g.conv, event_id: e.event_id }))
@@ -1365,31 +1591,62 @@ impl Engine {
             return Err(CoreError::Invalid("acuse"));
         }
         for id in &r.event_ids {
-            // Solo mensajes propios de esta conversación.
-            t.execute(
-                "INSERT INTO receipts (event_id, device_id, user_id, state, at)
-                 SELECT event_id, ?, ?, ?, ? FROM messages WHERE event_id = ? AND conv_id = ? AND status <> 'received'
-                 ON CONFLICT DO UPDATE SET state = max(state, excluded.state)",
-                params![e.author_device, e.author_user, r.state, self.now(), id, e.conv_id],
-            )?;
-            let below = if r.state == 2 { "'pending','sent','expired','delivered'" } else { "'pending','sent','expired'" };
-            t.execute(
-                &format!("UPDATE messages SET status = ? WHERE event_id = ? AND conv_id = ? AND status IN ({below})"),
-                params![if r.state == 2 { "read" } else { "delivered" }, id, e.conv_id],
-            )?;
+            self.apply_receipt(t, &e.conv_id, id, &e.author_device, &e.author_user, r.state)?;
         }
         self.changed(Change::Messages(e.conv_id));
         Ok(())
     }
 
-    fn on_resend(&self, t: &Connection, e: &Event, r: events::Resend) -> Result<()> {
+    fn apply_receipt(&self, t: &Connection, conv: &Id32, id: &Id16, device: &Id16, user: &Id32, state: u8) -> Result<()> {
+        let now = self.now();
+        let status: Option<String> = t
+            .query_row("SELECT status FROM messages WHERE event_id = ? AND conv_id = ?", params![id, conv], |r| r.get(0))
+            .optional()?;
+        let Some(status) = status else {
+            t.execute(
+                "INSERT INTO early_receipts (event_id, device_id, conv_id, user_id, state, at) VALUES (?,?,?,?,?,?)
+                 ON CONFLICT DO UPDATE SET state = max(state, excluded.state)",
+                params![id, device, conv, user, state, now],
+            )?;
+            return Ok(());
+        };
+        // Un hermano solo informa de que ya se leyó algo recibido; el
+        // contacto, de lo que hizo con algo nuestro.
+        let own = *user == me(t)?.user_id;
+        if own != (status == "received") || own && state != 2 {
+            return Ok(());
+        }
+        t.execute(
+            "INSERT INTO receipts (event_id, device_id, user_id, state, at) VALUES (?,?,?,?,?)
+             ON CONFLICT DO UPDATE SET state = max(state, excluded.state)",
+            params![id, device, user, state, now],
+        )?;
+        if !own {
+            let below = if state == 2 { "'pending','sent','expired','delivered'" } else { "'pending','sent','expired'" };
+            t.execute(
+                &format!("UPDATE messages SET status = ? WHERE event_id = ? AND status IN ({below})"),
+                params![if state == 2 { "read" } else { "delivered" }, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn on_resend(&self, t: &Connection, g: &Group, e: &Event, r: events::Resend) -> Result<()> {
         if r.seqs.len() > 100 {
             return Err(CoreError::Invalid("petición de reenvío"));
         }
         let me = me(t)?;
-        for seq in r.seqs.into_iter().collect::<BTreeSet<_>>() {
+        // NO se reenvía lo anterior a la incorporación de ese dispositivo.
+        let sql = "SELECT from_seq FROM peer_mailboxes WHERE group_id = ? AND device_id = ?";
+        let from: Option<i64> = t.query_row(sql, params![g.id, e.author_device], |r| r.get(0)).optional()?;
+        let Some(from) = from.map(|f| f as u64) else { return Ok(()) };
+        if r.seqs.iter().any(|s| *s < from) {
+            let b = events::body(&events::SeqBase { from });
+            self.emit_to(t, &e.conv_id, events::SEQ_BASE, b, To::Device(&e.author_device))?;
+        }
+        for seq in r.seqs.into_iter().filter(|s| *s >= from).collect::<BTreeSet<_>>() {
             if let Some(own) = events::own_event(t, &e.conv_id, &me.device_id, seq)? {
-                self.encrypt_and_queue(t, &own, Some(&e.author_device))?;
+                self.encrypt_and_queue(t, &own, To::Device(&e.author_device))?;
             }
         }
         Ok(())
@@ -1411,7 +1668,9 @@ impl Engine {
                 let ids = rows(t, sql, params![conv, state], |r| r.get::<_, Id16>(0))?;
                 for part in ids.chunks(1000) {
                     let b = events::body(&events::Receipt { event_ids: part.to_vec(), state });
-                    self.emit(t, &conv, events::RECEIPT, b)?;
+                    // A los dispositivos propios solo les importa lo leído.
+                    let to = if state == 2 { To::All } else { To::Contact };
+                    self.emit_to(t, &conv, events::RECEIPT, b, to)?;
                 }
                 t.execute("DELETE FROM pending_receipts WHERE conv_id = ? AND state = ?", params![conv, state])?;
             }
@@ -1434,10 +1693,10 @@ impl Engine {
                     )?;
                 }
                 let seqs = seqs.into_iter().map(|s| s as u64).collect();
-                self.emit_to(t, &conv, events::RESEND, events::body(&events::Resend { seqs }), Some(&dev))?;
+                self.emit_to(t, &conv, events::RESEND, events::body(&events::Resend { seqs }), To::Device(&dev))?;
             }
             t.execute("DELETE FROM gaps WHERE tries >= 5 AND next_at <= ?", [now])?;
-            Ok(())
+            self.replenish(t)
         })
     }
 
@@ -1583,7 +1842,7 @@ impl Engine {
     }
 
     async fn listen(&self, on_sync: &mut (impl FnMut(SyncSummary) + Send)) -> Result<()> {
-        let url = self.read(me)?.relay_url;
+        let url = self.read(devices::home)?.0;
         let first = self.sync_once().await?;
         let offline = first.incomplete;
         on_sync(first);
@@ -1682,9 +1941,10 @@ fn contact_key(c: &Connection, conv: &Id32) -> Result<Id32> {
     .ok_or(CoreError::NotFound)
 }
 
-/// Crea o actualiza el contacto y su conversación. Un cambio en la lista de
-/// dispositivos retira los grupos que contienen dispositivos ya excluidos.
-fn upsert_contact(t: &Connection, conv: &Id32, cert: &DeviceCert, list: &Signed, name: &str, state: &str) -> Result<()> {
+/// Crea o actualiza el contacto y su conversación, y devuelve si cambió su
+/// estado. Se retiran los grupos en los que ya no queda ningún dispositivo
+/// suyo autorizado: ocurre cuando recupera su identidad desde la frase.
+fn upsert_contact(t: &Connection, conv: &Id32, cert: &DeviceCert, list: &Signed, name: &str, state: &str) -> Result<bool> {
     let l = DeviceList::verify(list, &cert.ik_pub)?;
     if !l.devices.contains(&cert.device_id) {
         return Err(CoreError::Invalid("dispositivo no autorizado"));
@@ -1709,6 +1969,7 @@ fn upsert_contact(t: &Connection, conv: &Id32, cert: &DeviceCert, list: &Signed,
                 "INSERT INTO conversations (conv_id, conv_type, peer_user) VALUES (?, 'direct', ?)",
                 params![conv, cert.user_id],
             )?;
+            Ok(true)
         }
         Some((v, prev, was)) => {
             if version < v || version == v && raw != prev {
@@ -1727,16 +1988,34 @@ fn upsert_contact(t: &Connection, conv: &Id32, cert: &DeviceCert, list: &Signed,
             )?;
             let used = rows(
                 t,
-                "SELECT p.group_id, p.device_id FROM peer_mailboxes p JOIN groups g USING (group_id) WHERE g.conv_id = ?",
-                [conv],
+                "SELECT p.group_id, p.device_id FROM peer_mailboxes p JOIN groups g USING (group_id)
+                 WHERE g.conv_id = ? AND p.user_id = ?",
+                params![conv, cert.user_id],
                 |r| Ok((r.get::<_, Id32>(0)?, r.get::<_, Id16>(1)?)),
             )?;
-            for (g, _) in used.iter().filter(|(_, d)| !l.devices.contains(d)) {
-                t.execute("UPDATE groups SET state = 'superseded' WHERE group_id = ?", [g])?;
+            let live: BTreeSet<_> = used.iter().filter(|(_, d)| l.devices.contains(d)).map(|(g, _)| *g).collect();
+            for (g, _) in used.iter().filter(|(g, _)| !live.contains(g)) {
+                t.execute("UPDATE groups SET state = 'superseded' WHERE group_id = ? AND state = 'active'", [g])?;
             }
+            Ok(state == "accepted" && was != "accepted")
         }
     }
+}
+
+fn put_list(t: &Connection, g: &Id32, user: &Id32, list: &[u8]) -> Result<()> {
+    t.execute(
+        "INSERT INTO group_lists (group_id, user_id, device_list) VALUES (?,?,?)
+         ON CONFLICT DO UPDATE SET device_list = excluded.device_list",
+        params![g, user, list],
+    )?;
     Ok(())
+}
+
+fn lists(c: &Connection, g: &Id32) -> Result<BTreeMap<Id32, Signed>> {
+    rows(c, "SELECT user_id, device_list FROM group_lists WHERE group_id = ?", [g], |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)))?
+        .into_iter()
+        .map(|(u, l)| Ok((u, decode(&l)?)))
+        .collect()
 }
 
 fn insert_group(t: &Connection, id: &Id32, conv: &Id32, log: &LogRef, init: Option<&[u8]>, now: i64) -> Result<()> {
@@ -1748,12 +2027,15 @@ fn insert_group(t: &Connection, id: &Id32, conv: &Id32, log: &LogRef, init: Opti
     Ok(())
 }
 
-fn put_peer(t: &Connection, g: &Id32, dev: &Id16, user: &Id32, a: &MailboxAddress, order: &str) -> Result<()> {
+/// Añade un miembro al grupo. Podrá pedir reenvíos desde este momento o desde
+/// que entró en otro grupo de la misma conversación.
+fn put_peer(t: &Connection, g: &Group, a: &PeerAddress) -> Result<()> {
     t.execute(
-        "INSERT INTO peer_mailboxes (group_id, device_id, user_id, address, order_key) VALUES (?,?,?,?,?)
-         ON CONFLICT DO UPDATE SET address = excluded.address, order_key = excluded.order_key
-         WHERE excluded.order_key > order_key",
-        params![g, dev, user, encode(a), order],
+        "INSERT INTO peer_mailboxes (group_id, device_id, user_id, address, from_seq)
+         SELECT ?1, ?2, ?3, ?4, coalesce(
+             (SELECT min(from_seq) FROM peer_mailboxes JOIN groups USING (group_id) WHERE conv_id = ?5 AND device_id = ?2),
+             (SELECT next_seq FROM conversations WHERE conv_id = ?5))",
+        params![g.id, a.device_id, a.user_id, encode(&a.address), g.conv],
     )?;
     Ok(())
 }
@@ -1801,23 +2083,16 @@ fn prepare_rotation(t: &Connection, g: &Group) -> Result<()> {
     let me = me(t)?;
     let p = Provider::new(t);
     let d = Device::load(&p, &me.dk_pub, me.cert)?;
-    let c = mls::prepare_update(&p, &d, &mut mls::load(&p, &g.id)?, &g.log_id)?;
-    let body = relay::log_body(&g.log_url, &g.log_id, c.epoch, &c.data, &c.write_key, &c.next_write_pk)?;
-    t.execute(
-        "INSERT INTO pending_commits (group_id, epoch, data, log_body) VALUES (?,?,?,?)",
-        params![g.id, c.epoch as i64, c.data, body],
-    )?;
-    Ok(())
+    let c = mls::prepare_commit(&p, &d, &mut mls::load(&p, &g.id)?, &g.log_id, None, vec![], &[])?;
+    save_commit(t, g, &c, None)
 }
 
-fn merge_own_commit(t: &Connection, g: &Group, now: i64) -> Result<()> {
-    let p = Provider::new(t);
-    mls::merge_own(&p, &mut mls::load(&p, &g.id)?)?;
-    t.execute("DELETE FROM pending_commits WHERE group_id = ?", [g.id])?;
-    t.execute("UPDATE groups SET own_update_at = ? WHERE group_id = ?", params![now, g.id])?;
-    for a in rows(t, "SELECT address FROM peer_mailboxes WHERE group_id = ?", [g.id], |r| r.get::<_, Vec<u8>>(0))? {
-        enqueue(t, &decode(&a)?, env::LOG_HINT, vec![], None, true, now)?;
-    }
+fn save_commit(t: &Connection, g: &Group, c: &mls::Prepared, change: Option<Vec<u8>>) -> Result<()> {
+    let body = relay::log_body(&g.log_url, &g.log_id, c.epoch, &c.data, &c.write_key, &c.next_write_pk)?;
+    t.execute(
+        "INSERT INTO pending_commits (group_id, epoch, data, log_body, change, welcome) VALUES (?,?,?,?,?,?)",
+        params![g.id, c.epoch as i64, c.data, body, change, c.welcome],
+    )?;
     Ok(())
 }
 
@@ -1829,7 +2104,7 @@ mod tests {
     #[test]
     fn author_must_match_sender() {
         let dir = tempfile::tempdir().unwrap();
-        let p = Profile { display_name: "a".into(), relay_url: "https://r.example".into(), access_code: None };
+        let p = Profile { display_name: "a".into(), device_name: "d".into(), relay_url: "https://r.example".into(), access_code: None };
         let (e, _) = Engine::create(&dir.path().join("db"), &[1; 32], p, None, Options::new().unwrap()).unwrap();
         let from = DeviceCert {
             v: 1, user_id: Id32([1; 32]), ik_pub: Id32([0; 32]), device_id: Id16([1; 16]), dk_pub: Id32([0; 32]), created_at: 0,

@@ -56,10 +56,11 @@ private const val LIST = "list"
 private const val INVITE = "invite"
 private const val ACCEPT = "accept"
 private const val SETTINGS = "settings"
+private const val DEVICES = "devices"
 
 /** Navegación mínima: una pantalla fija o el identificador de una conversación. */
 @Composable
-fun Home(app: App, core: Core, request: MutableStateFlow<MainActivity.Request?>) {
+fun Home(app: App, core: Core, request: MutableStateFlow<MainActivity.Request?>, revoked: Boolean) {
     var screen by rememberSaveable { mutableStateOf(LIST) }
     var link by rememberSaveable { mutableStateOf("") }
     val pending by request.collectAsStateWithLifecycle()
@@ -75,28 +76,33 @@ fun Home(app: App, core: Core, request: MutableStateFlow<MainActivity.Request?>)
         request.value = null
     }
     val chats by remember(core) { core.conversationsFlow() }.collectAsStateWithLifecycle(null)
-    val back = { screen = LIST }
+    val back = { screen = if (screen == DEVICES) SETTINGS else LIST }
     BackHandler(screen != LIST, back)
     when (screen) {
-        LIST -> Chats(chats) { screen = it }
+        LIST -> Chats(chats, revoked) { screen = it }
         INVITE -> Invite(core, back)
         ACCEPT -> Accept(core, link, back) {
             link = ""
             screen = it
         }
-        SETTINGS -> Settings(app, core, back)
-        else -> chats?.find { it.convId == screen }?.let { Chat(app, core, it, back) }
+        SETTINGS -> Settings(app, core, back) { screen = DEVICES }
+        DEVICES -> Devices(core, back)
+        else -> chats?.find { it.convId == screen }?.let { Chat(app, core, it, revoked, back) }
     }
 }
 
 @Composable
-private fun Chats(chats: List<Conversation>?, open: (String) -> Unit) {
+private fun Chats(chats: List<Conversation>?, revoked: Boolean, open: (String) -> Unit) {
     Screen(stringResource(R.string.app_name), rememberActions(), menu = {
         TextButton({ open(SETTINGS) }) { Text(stringResource(R.string.settings)) }
     }, bottom = {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp)) {
-            Wide(R.string.invite_new) { open(INVITE) }
-            TextButton({ open(ACCEPT) }, Modifier.fillMaxWidth()) { Text(stringResource(R.string.invite_accept)) }
+            if (revoked) {
+                Text(stringResource(R.string.revoked), color = MaterialTheme.colorScheme.error)
+            } else {
+                Wide(R.string.invite_new) { open(INVITE) }
+                TextButton({ open(ACCEPT) }, Modifier.fillMaxWidth()) { Text(stringResource(R.string.invite_accept)) }
+            }
         }
     }) { padding ->
         if (chats?.isEmpty() == true) Form(padding) { Text(stringResource(R.string.chats_empty)) }
@@ -156,7 +162,7 @@ private fun Accept(core: Core, link: String, back: () -> Unit, open: (String) ->
 }
 
 @Composable
-private fun Settings(app: App, core: Core, back: () -> Unit) {
+private fun Settings(app: App, core: Core, back: () -> Unit, devices: () -> Unit) {
     val actions = rememberActions()
     val push = app.push
     var mode by remember { mutableStateOf(push.mode) }
@@ -173,6 +179,11 @@ private fun Settings(app: App, core: Core, back: () -> Unit) {
     }
     Screen(stringResource(R.string.settings), actions, back) { padding ->
         Form(padding) {
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.devices)) },
+                modifier = Modifier.clickable(onClick = devices),
+            )
+            HorizontalDivider()
             Text(stringResource(R.string.push_title), style = MaterialTheme.typography.titleMedium)
             Text(stringResource(R.string.push_text))
             if (push.fcmAvailable) {

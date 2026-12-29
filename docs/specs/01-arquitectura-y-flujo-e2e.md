@@ -74,7 +74,7 @@ Si dos documentos se contradicen, manda el 02.
 1. Alice crea una invitación (QR o enlace) con su clave de identidad, un KeyPackage y un buzón nuevo.
 2. Bob la abre y crea el grupo MLS `direct`: el dispositivo de Alice y todos los de Bob.
 3. Bob envía el Welcome al buzón de la invitación. Alice lo ve como **solicitud**; mientras no la acepte no se envían acuses.
-4. Al aceptar, Alice añade sus demás dispositivos con un commit.
+4. El dispositivo de Alice añade a los demás suyos con un commit. La solicitud aparece en todos y se acepta en cualquiera.
 5. Ambos pueden comparar el código de seguridad (02 §2.4).
 
 ### 4.2 Enviar un mensaje
@@ -113,10 +113,12 @@ Un cierre en cualquier punto se recupera al arrancar. Un reenvío duplicado se d
 
 ### 4.6 Añadir un dispositivo propio
 
-1. El dispositivo nuevo muestra un QR con su clave, un KeyPackage y un buzón.
-2. Un dispositivo administrador lo escanea, pide confirmación y firma su certificado y la nueva lista de dispositivos.
-3. Lo añade a `self_sync` y a cada conversación.
-4. El historial anterior llega del archivo BYOS o, sin BYOS, en un paquete cifrado enviado por el dispositivo administrador. MLS no permite descifrar mensajes previos a la incorporación.
+1. El dispositivo nuevo muestra un QR con su clave, su nombre y un buzón. Vale una hora.
+2. El dispositivo administrador lo escanea, pide confirmación, firma su certificado y la nueva lista de dispositivos, y se los envía.
+3. El nuevo responde con KeyPackages. El administrador lo añade a `self_sync` y a todas las conversaciones, y le envía los contactos.
+4. El nuevo ve los mensajes que cada persona envía desde que supo de él. MLS no permite descifrar los anteriores. El historial llegará con el archivo BYOS (fase 4).
+
+Detalle en [02 §2.3](02-protocolo-y-modelo-de-amenaza.md).
 
 ### 4.7 Recuperación
 
@@ -156,7 +158,7 @@ El límite de 100 hojas existe porque cada mensaje se sube una vez por dispositi
 | 0 | Vectores de prueba y revisión de 02 | Formatos congelados como `v1` |
 | 1 | `core-rs` + relay + CLI, chat 1-a-1 | Ver pruebas §7 |
 | 2 | Android con push | Entrega con la app en segundo plano y en Doze |
-| 3 | Multi-dispositivo y Desktop | Alta, revocación y convergencia de 3 dispositivos |
+| 3 | Multi-dispositivo; Desktop con interfaz gráfica pendiente (hoy, `mx`) | Alta, revocación y convergencia de 3 dispositivos |
 | 4 | Adjuntos y BYOS (disco, S3, WebDAV) | Recuperación completa desde frase + BYOS |
 | 5 | Grupos | Commits concurrentes sin bifurcación |
 | 6 | `iroh`, Google Drive, Valkey, iOS | Según demanda |

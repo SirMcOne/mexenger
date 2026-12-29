@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use core_rs::{Change, ContactState, CoreError, Engine, Id16, Id32, MessageView, Options, Profile, Status};
+use core_rs::{
+    Change, ContactState, CoreError, DeviceInfo, DeviceStatus, Engine, Id16, Id32, MessageView, Notice, Options, Profile, Status,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 type Res<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -32,12 +34,37 @@ enum Cmd {
         name: String,
         #[arg(long)]
         relay: String,
+        /// Nombre de este dispositivo; solo lo ven los tuyos
+        #[arg(long, default_value = "Terminal")]
+        device: String,
         /// Lee una frase existente de la entrada estándar
         #[arg(long)]
         restore: bool,
         #[arg(long, env = "RELAY_ACCESS_CODE", hide_env_values = true)]
         access_code: Option<String>,
     },
+    /// Une este dispositivo a una identidad que ya existe en otro
+    Link {
+        /// Nombre de este dispositivo; solo lo ven los tuyos
+        #[arg(long, default_value = "Terminal")]
+        device: String,
+        /// Necesario la primera vez
+        #[arg(long)]
+        relay: Option<String>,
+        #[arg(long, env = "RELAY_ACCESS_CODE", hide_env_values = true)]
+        access_code: Option<String>,
+    },
+    /// Da acceso a tu cuenta a otro dispositivo
+    Approve {
+        code: String,
+        /// No pide confirmación
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Lista tus dispositivos
+    Devices,
+    /// Quita uno de tus dispositivos
+    Revoke { device: String },
     /// Genera una invitación de un solo uso
     Invite,
     /// Acepta una invitación recibida
@@ -113,7 +140,21 @@ fn clean(s: &str) -> String {
     s.chars().map(|c| if c.is_control() && c != '\n' { '�' } else { c }).collect()
 }
 
+fn find_device(e: &Engine, q: &str) -> Res<DeviceInfo> {
+    let mut hits: Vec<_> =
+        e.devices()?.into_iter().filter(|d| d.device_id.to_string().starts_with(q) || d.name == q).collect();
+    match hits.len() {
+        1 => Ok(hits.remove(0)),
+        0 => Err("no hay ningún dispositivo con ese nombre o identificador".into()),
+        _ => Err("hay varios dispositivos posibles: usa el identificador".into()),
+    }
+}
+
 fn line(peer: &str, m: &MessageView) -> String {
+    if let Some(n) = m.notice {
+        let what = if n == Notice::DeviceAdded { "añadió" } else { "quitó" };
+        return format!("— {} {what} un dispositivo —", clean(peer));
+    }
     let who = if m.own { "yo" } else { peer };
     let mark = match m.status {
         Status::Pending => " (en cola)",
@@ -149,7 +190,7 @@ async fn run() -> Res {
     let mut o = Options::new()?;
     o.allow_insecure = a.insecure;
 
-    if let Cmd::Init { name, relay, restore, access_code } = a.cmd {
+    if let Cmd::Init { name, relay, device, restore, access_code } = a.cmd {
         let mut phrase = None;
         if restore {
             eprintln!("Escribe las 24 palabras:");
@@ -158,7 +199,7 @@ async fn run() -> Res {
             phrase = Some(s);
         }
         let key = load_key(&a.db).or_else(|_| new_key(&a.db))?;
-        let p = Profile { display_name: name, relay_url: relay, access_code };
+        let p = Profile { display_name: name, device_name: device, relay_url: relay, access_code };
         let (e, words) = Engine::create(&a.db, &key, p, phrase.as_deref(), o)?;
         println!("Identidad: {}", e.user_id()?);
         if phrase.is_none() {
@@ -167,9 +208,63 @@ async fn run() -> Res {
         return Ok(());
     }
 
+    if let Cmd::Link { device, relay, access_code } = a.cmd {
+        let key = load_key(&a.db).or_else(|_| new_key(&a.db))?;
+        let e = match relay {
+            Some(r) => Engine::link(&a.db, &key, &device, &r, access_code, o)?,
+            None => Engine::open(&a.db, &key, o)?,
+        };
+        return link(&e).await;
+    }
+
     let e = Engine::open(&a.db, &load_key(&a.db)?, o)?;
+    match e.status()? {
+        DeviceStatus::Linking => return Err("falta aprobar este dispositivo: usa «mx link»".into()),
+        DeviceStatus::Revoked => eprintln!("Este dispositivo fue desvinculado: solo conserva lo ya recibido."),
+        DeviceStatus::Ready => {}
+    }
     match a.cmd {
-        Cmd::Init { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::Link { .. } => unreachable!(),
+        Cmd::Approve { code, yes } => {
+            let r = e.inspect_link(&code)?;
+            if !yes {
+                eprint!(
+                    "«{}» podrá leer y escribir en todas tus conversaciones.\n\
+                     Continúa solo si el código es de un dispositivo tuyo que tienes delante. ¿Añadirlo? [s/N] ",
+                    clean(&r.name)
+                );
+                let mut s = String::new();
+                std::io::stdin().read_line(&mut s)?;
+                if !matches!(s.trim(), "s" | "S" | "sí") {
+                    return Err("cancelado".into());
+                }
+            }
+            e.approve_device(&code)?;
+            eprintln!("Esperando al dispositivo…");
+            for _ in 0..30 {
+                sync(&e).await?;
+                if e.devices()?.iter().any(|d| d.device_id == r.device_id && d.synced) {
+                    sync(&e).await?;
+                    println!("Añadido: {}", clean(&r.name));
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            println!("Aprobado. Terminará cuando ambos se sincronicen.");
+        }
+        Cmd::Devices => {
+            sync(&e).await?;
+            for d in e.devices()? {
+                let note = if d.this { " (este)" } else if d.synced { "" } else { " (alta sin terminar)" };
+                println!("{:.12}  {}{note}", d.device_id.to_string(), clean(&d.name));
+            }
+        }
+        Cmd::Revoke { device } => {
+            let d = find_device(&e, &device)?;
+            e.revoke_device(d.device_id)?;
+            sync(&e).await?;
+            println!("Quitado: {}. Lo que ya recibió sigue en él.", clean(&d.name));
+        }
         Cmd::Invite => println!("{}", e.create_invite().await?),
         Cmd::Join { invite } => {
             println!("{}", e.accept_invite(&invite)?);
@@ -227,6 +322,29 @@ async fn run() -> Res {
         Cmd::Sync => sync(&e).await?,
         Cmd::Chat { chat } => live(e, &chat).await?,
     }
+    Ok(())
+}
+
+/// Muestra el código y espera la aprobación.
+async fn link(e: &Engine) -> Res {
+    if e.status()? == DeviceStatus::Linking {
+        eprintln!("Apruébalo en tu dispositivo principal con «mx approve <código>». Vale una hora:\n");
+        println!("{}", e.link_uri().await?);
+        while e.status()? == DeviceStatus::Linking {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            e.sync_once().await?;
+        }
+    }
+    // El principal responde a los datos que acabamos de enviarle.
+    for _ in 0..30 {
+        if e.devices()?.iter().filter(|d| !d.this).any(|d| d.synced) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        e.sync_once().await?;
+    }
+    sync(e).await?;
+    println!("Vinculado a la identidad {}", e.user_id()?);
     Ok(())
 }
 

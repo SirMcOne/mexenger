@@ -38,7 +38,7 @@ class DeviceTest {
         assertContentEquals(DbKey(app).load(), DbKey(app).load())
 
         val db = File(app.cacheDir, "peer-${System.nanoTime()}.db").path
-        val b = createCore(db, ByteArray(32) { 1 }, "Bruno", relay, null, generatePhrase(), true)
+        val b = createCore(db, ByteArray(32) { 1 }, "Bruno", "Móvil", relay, null, generatePhrase(), true)
         val invite = runBlocking { b.createInvite() }
 
         // El enlace abre la pantalla, pero no acepta por sí solo.

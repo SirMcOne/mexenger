@@ -44,7 +44,7 @@ class SyncWorkerTest {
         app.session.state.first { it == Session.State.NEW }
         app.session.create(generatePhrase(), "Alicia", relay.url, null)
         val a = app.session.core.value!!
-        val b = createCore(File(relay.dir, "b.db").path, ByteArray(32), "Bruno", relay.url, null, generatePhrase(), true)
+        val b = createCore(File(relay.dir, "b.db").path, ByteArray(32), "Bruno", "Móvil", relay.url, null, generatePhrase(), true)
         val conv = b.acceptInvite(a.createInvite())
         b.sendText(conv, "contenido de un desconocido")
         b.syncOnce()

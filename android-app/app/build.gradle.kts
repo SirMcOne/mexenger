@@ -66,6 +66,7 @@ dependencies {
     implementation(libs.lifecycle.compose)
     implementation(libs.lifecycle.process)
     implementation(libs.lifecycle.viewmodel)
+    implementation(libs.qr)
     implementation(libs.unifiedpush)
     implementation(libs.work)
     testImplementation(kotlin("test-junit"))

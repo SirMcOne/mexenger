@@ -13,8 +13,8 @@ mod relay;
 
 pub use codec::{Id16, Id32};
 pub use engine::{
-    Change, ContactState, Conversation, Engine, IncomingMessage, MessageView, Options, Profile,
-    PushTarget, Status, SyncSummary, TxPoint,
+    Change, ContactState, Conversation, DeviceInfo, DeviceStatus, Engine, IncomingMessage, LinkRequest, MessageView,
+    Notice, Options, Profile, PushTarget, Status, SyncSummary, TxPoint,
 };
 pub use error::{CoreError, Result};
 

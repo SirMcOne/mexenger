@@ -41,6 +41,7 @@ type boxRec struct {
 	NextKP  uint64 `cbor:"n"`
 	KPs     uint32 `cbor:"k"`
 	Expires int64  `cbor:"x"`
+	Push    []byte `cbor:"p,omitempty"`
 }
 
 type logRec struct {
@@ -277,6 +278,32 @@ func (p *Pebble) TouchBox(id wire.ID) error {
 	}
 	b.put(key(pBox, id), r)
 	return b.commit()
+}
+
+func (p *Pebble) SetPush(id wire.ID, target []byte) error {
+	return p.updatePush(id, target, func([]byte) bool { return true })
+}
+
+func (p *Pebble) ClearPush(id wire.ID, old []byte) error {
+	return p.updatePush(id, nil, func(cur []byte) bool { return bytes.Equal(cur, old) })
+}
+
+func (p *Pebble) updatePush(id wire.ID, target []byte, when func([]byte) bool) error {
+	defer lock(&p.boxes, id)()
+	r, err := p.box(id)
+	if err != nil || !when(r.Push) {
+		return err
+	}
+	r.Push = target
+	b := p.batch()
+	defer b.Close()
+	b.put(key(pBox, id), r)
+	return b.commit()
+}
+
+func (p *Pebble) Push(id wire.ID) ([]byte, error) {
+	r, err := p.box(id)
+	return r.Push, err
 }
 
 func (p *Pebble) CheckSendToken(id wire.ID, tok wire.Hash) error {

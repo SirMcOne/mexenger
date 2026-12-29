@@ -40,7 +40,7 @@ Si dos documentos se contradicen, manda el 02.
 |---|---|---|
 | `core-rs` | Protocolo, base de datos, sincronización | Sí |
 | `relay-go`, modo `relay` | Buzones, log de commits, KeyPackages, blobs temporales | Sí |
-| `relay-go`, modo `push-gateway` | Traduce avisos opacos a FCM. Lo opera quien publica la app | Solo con FCM |
+| `relay-go/cmd/push-gateway` | Traduce avisos opacos a FCM. Lo opera quien publica la app | Solo con FCM |
 | BYOS | Archivo cifrado y recuperación | No |
 | `iroh` | Transferencia directa entre dispositivos propios | No, fase 6 |
 
@@ -60,7 +60,6 @@ Si dos documentos se contradicen, manda el 02.
 │   │   ├── media/       # Cifrado por trozos
 │   │   ├── archive/     # BYOS vía OpenDAL
 │   │   ├── engine.rs    # Única fachada pública
-│   │   └── ffi.rs       # UniFFI
 │   └── tests/           # Simulador de red y fallos
 ├── cli/                 # Cliente de pruebas, primer consumidor de core-rs
 ├── relay-go/

@@ -18,7 +18,6 @@ Además: `chacha20poly1305`, `argon2`, `ed25519-dalek`, `zeroize`, `tokio`, un c
 
 - `rusqlite` se mantiene en 0.41 porque es la que exige `openmls_sqlite_storage` 0.4, aunque exista 0.44. Las dos no pueden enlazar SQLite por separado.
 - HPKE usa la implementación que ya incluye `openmls_rust_crypto`.
-- `reqwest` verifica certificados con el almacén del sistema; en Android eso exige inicializar `rustls-platform-verifier` por JNI. Se resuelve en la fase 2.
 - Se eliminan `cr-sqlite`, `automerge`, `yrs` y `load_extension`.
 - Con `iroh` hay que configurar relays y descubrimiento propios o informar al usuario de que intervienen terceros.
 
@@ -84,50 +83,40 @@ El esquema vigente es [`core-rs/src/db/schema.sql`](../../core-rs/src/db/schema.
 
 ### 4.1 Compilación
 
-```bash
-rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-```
+`core-ffi` expone el núcleo con UniFFI. Gradle lo compila con `cargo-ndk`, genera el código Kotlin y lo incluye en la app; no hay pasos manuales ni código generado en el repositorio. Ver [`android-app/README.md`](../../android-app/README.md).
 
-```bash
-cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
-  -o ../android-app/app/src/main/jniLibs build --release
-```
-
-```bash
-cargo build && cargo run --bin uniffi-bindgen generate \
-  --library target/debug/libcore_rs.so \
-  --language kotlin \
-  --out-dir ../android-app/app/src/main/kotlin/com/app/core
-```
-
-- Los bindings se generan desde la biblioteca de depuración del host: en la de producción, los metadatos pueden perderse al eliminar símbolos.
-- Los `.so` de 64 bits deben admitir páginas de memoria de 16 KiB, requisito de Google Play. Se usa NDK r28 o posterior y se comprueba en CI.
+- El código Kotlin se genera desde la biblioteca de depuración del host: en la de producción, los metadatos pueden perderse al eliminar símbolos.
+- Los `.so` de 64 bits admiten páginas de memoria de 16 KiB, requisito de Google Play. Se usa NDK r28.
+- TLS usa las raíces de Mozilla incluidas en el binario, igual en todas las plataformas. Una CA privada instalada en el teléfono no se acepta. El intercambio de claves prefiere el híbrido poscuántico X25519MLKEM768.
 - `minSdk` 28. `com.app` es un identificador provisional y no puede publicarse.
 
 ### 4.2 Clave de la base
 
 1. Generar 32 bytes con `SecureRandom`.
-2. Crear una clave AES-256-GCM en Android Keystore. Intentar StrongBox y, ante `StrongBoxUnavailableException`, usar el TEE.
-3. Guardar solo el texto cifrado y el IV en `noBackupFilesDir`.
+2. Crear una clave AES-256-GCM en Android Keystore, con un alias nuevo cada vez. Intentar StrongBox y, ante `StrongBoxUnavailableException`, usar el TEE.
+3. Guardar solo el alias, el texto cifrado y el IV en `noBackupFilesDir`.
 4. Al arrancar, descifrar, pasar los bytes a `core-rs` y sobrescribir el array.
 
 - No exigir autenticación biométrica para esta clave: impediría sincronizar en segundo plano. El bloqueo de la app es una protección de UI independiente.
 - Desactivar `allowBackup` y excluir todo en `dataExtractionRules`, incluida la transferencia entre dispositivos.
-- Si se pierde la clave del Keystore, la base no es recuperable: se ofrece vincular o recuperar con la frase, sin borrar automáticamente.
+- Si se pierde la clave del Keystore, la base no es recuperable: se ofrece vincular o recuperar con la frase. La base y su clave se apartan con otro nombre, sin borrarlas.
 
 ### 4.3 Segundo plano
 
+- La frase se genera, se muestra y se comprueba antes de crear la identidad: si la app se cierra a medias, no queda una identidad sin copia.
 - `Engine` pertenece a `Application`. UI, `FcmService` y `SyncWorker` comparten instancia y proceso.
 - `FcmService` encola trabajo único acelerado, con `RUN_AS_NON_EXPEDITED_WORK_REQUEST` si no queda cuota.
 - `SyncWorker` llama a `sync_once` con plazo y publica notificaciones locales.
 - FCM puede rebajar la prioridad si los avisos de alta prioridad no producen notificaciones visibles. Por eso los avisos de control, como los acuses, no deben despertar el teléfono: el cliente los agrupa con `X-Push: none` en el depósito.
 - Hay sincronización periódica de respaldo cada 15 minutos como mínimo; Doze puede retrasarla. BYOS usa otra tarea, con red sin límite de datos por defecto.
-- UnifiedPush se elige en ajustes o cuando no hay servicios de Google.
+- UnifiedPush se elige en ajustes. El aviso se envía sin cifrar, porque no lleva datos: los distribuidores que exigen Web Push (RFC 8291) pueden rechazarlo.
+- Firebase se inicia a mano y solo si la compilación incluye su configuración. Sin ella no se contacta con Google.
+- El núcleo registra el destino en cada buzón, lo renueva a los 30 días y avisa a la UI si el relay no lo admite.
 - Las notificaciones ocultan el contenido en pantalla bloqueada por defecto.
 
 ### 4.4 UI
 
-Compose observa flujos alimentados por `ChangeListener`; nunca consulta la red. `FLAG_SECURE` es opcional en las conversaciones y obligatorio al mostrar la frase.
+Compose observa flujos alimentados por `Core.changes()`; nunca consulta la red. `FLAG_SECURE` es opcional en las conversaciones y obligatorio al mostrar la frase.
 
 ## 5. Desktop: Windows y Linux
 

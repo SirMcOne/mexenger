@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/SirMcOne/mexenger/relay-go/internal/auth"
+	"github.com/SirMcOne/mexenger/relay-go/internal/push"
 	"github.com/SirMcOne/mexenger/relay-go/internal/store"
 	"github.com/SirMcOne/mexenger/relay-go/internal/wire"
 )
@@ -38,6 +39,8 @@ type Config struct {
 	TrustedProxies []netip.Prefix
 	Now            func() time.Time
 	Limits         Limits
+	PushGateways   []string // Pasarelas admitidas, sin barra final.
+	UnifiedPush    bool
 }
 
 type Server struct {
@@ -46,6 +49,7 @@ type Server struct {
 	auth    *auth.Manager
 	hub     *hub
 	lim     *limiters
+	push    *push.Sender
 	metrics metrics
 
 	ctx    context.Context
@@ -62,8 +66,11 @@ func New(cfg Config, st store.Store) *Server {
 		cfg.Limits = DefaultLimits()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Server{cfg: cfg, store: st, auth: auth.NewManager(cfg.Host, cfg.Now),
+	s := &Server{cfg: cfg, store: st, auth: auth.NewManager(cfg.Host, cfg.Now),
 		hub: newHub(), lim: newLimiters(cfg.Limits), ctx: ctx, cancel: cancel}
+	s.push = push.New(st, cfg.PushGateways, cfg.UnifiedPush, s.hub.active)
+	s.hub.push = s.push.Notify
+	return s
 }
 
 // Close cierra los WebSocket y espera a que dejen de usar el almacén.
@@ -72,10 +79,11 @@ func (s *Server) Close() {
 	s.cancel()
 	s.wsMu.Unlock()
 	s.wg.Wait()
+	s.push.Close()
 }
 
 // Sweep limpia el estado en memoria.
-func (s *Server) Sweep() { s.auth.Sweep(); s.lim.sweep() }
+func (s *Server) Sweep() { s.auth.Sweep(); s.lim.sweep(); s.push.Sweep() }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -95,6 +103,8 @@ func (s *Server) Handler() http.Handler {
 	h("DELETE /v1/box/{id}", s.owned(s.deleteBox))
 	h("GET /v1/box/{id}/msg", s.owned(s.listMessages))
 	h("POST /v1/box/{id}/ack", s.owned(s.ack))
+	h("PUT /v1/box/{id}/push", s.owned(s.putPush))
+	h("DELETE /v1/box/{id}/push", s.owned(s.deletePush))
 	h("PUT /v1/box/{id}/kp", s.owned(s.putKeyPackages))
 	h("GET /v1/box/{id}/kp", s.owned(s.countKeyPackages))
 	h("PUT /v1/box/{id}/msg/{blob}", s.deposit)
@@ -132,6 +142,8 @@ func classify(err error) apiError {
 		return e
 	case errors.As(err, &tooBig):
 		return errTooLarge
+	case errors.Is(err, push.ErrTarget):
+		return apiError{400, "bad_push_target"}
 	case errors.Is(err, store.ErrNotFound):
 		return errNotFound
 	case errors.Is(err, store.ErrConflict):
@@ -254,6 +266,7 @@ func (s *Server) info(w http.ResponseWriter, _ *http.Request) error {
 	writeJSON(w, 200, map[string]any{
 		"version": Version, "name": s.cfg.Name, "relay_host": s.cfg.Host,
 		"max_envelope": MaxEnvelope, "access_code_required": s.cfg.AccessCode != "",
+		"push_gateways": append([]string{}, s.cfg.PushGateways...), "unified_push": s.cfg.UnifiedPush,
 	})
 	return nil
 }
@@ -338,6 +351,33 @@ func (s *Server) deleteBox(w http.ResponseWriter, _ *http.Request, id wire.ID) e
 	return nil
 }
 
+func (s *Server) putPush(w http.ResponseWriter, r *http.Request, id wire.ID) error {
+	var t push.Target
+	if err := readJSON(w, r, &t); err != nil {
+		return err
+	}
+	if err := s.push.Check(t); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	if err := s.store.SetPush(id, raw); err != nil {
+		return err
+	}
+	w.WriteHeader(204)
+	return nil
+}
+
+func (s *Server) deletePush(w http.ResponseWriter, _ *http.Request, id wire.ID) error {
+	if err := s.store.SetPush(id, nil); err != nil {
+		return err
+	}
+	w.WriteHeader(204)
+	return nil
+}
+
 func validEnvelope(n int) bool {
 	switch n {
 	case 1 << 10, 4 << 10, 16 << 10, 64 << 10, MaxEnvelope:
@@ -380,6 +420,9 @@ func (s *Server) deposit(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if created {
+		if r.Header.Get("X-Push") != "none" {
+			s.hub.alert(id, blob)
+		}
 		s.hub.notify(id)
 	}
 	w.WriteHeader(status(created))
@@ -446,6 +489,7 @@ func (s *Server) ack(w http.ResponseWriter, r *http.Request, id wire.ID) error {
 	if err := s.store.Ack(id, ids); err != nil {
 		return err
 	}
+	s.hub.acked(id, ids)
 	w.WriteHeader(204)
 	return nil
 }

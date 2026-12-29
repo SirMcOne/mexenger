@@ -11,6 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message as WsMessage};
+use tokio_tungstenite::Connector;
 
 use crate::codec::{encode, sha256, sign, Id16, Id32};
 use crate::error::{CoreError, Result};
@@ -47,16 +48,23 @@ pub trait WsStream: Send {
     async fn recv(&mut self) -> std::result::Result<Vec<u8>, NetError>;
 }
 
-pub struct HttpTransport(reqwest::Client);
+pub struct HttpTransport(reqwest::Client, Arc<rustls::ClientConfig>);
 
 impl HttpTransport {
     pub fn new() -> Result<Self> {
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| CoreError::Network)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         reqwest::Client::builder()
+            .tls_backend_preconfigured(tls.clone())
             .timeout(TIMEOUT)
             .connect_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map(Self)
+            .map(|c| Self(c, Arc::new(tls)))
             .map_err(|_| CoreError::Network)
     }
 }
@@ -87,7 +95,7 @@ impl Transport for HttpTransport {
 
     async fn connect(&self, url: &str) -> std::result::Result<Box<dyn WsStream>, NetError> {
         let cfg = WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20));
-        let c = tokio_tungstenite::connect_async_with_config(url, Some(cfg), true);
+        let c = tokio_tungstenite::connect_async_tls_with_config(url, Some(cfg), true, Some(Connector::Rustls(self.1.clone())));
         let (s, _) = tokio::time::timeout(TIMEOUT, c).await.map_err(|_| NetError)?.map_err(|_| NetError)?;
         Ok(Box::new(Ws(s)))
     }
@@ -254,6 +262,25 @@ impl Relay {
 
     pub async fn delete_box(&self, relay: &str, sess: &str, id: &Id32) -> Result<()> {
         ok(self.call("DELETE", relay, format!("box/{}", b64(&id.0)), Some(sess.into()), vec![], vec![]).await?)?;
+        Ok(())
+    }
+
+    /// Un destino por cada buzón. `gateway` es una URL base distinta del relay.
+    pub async fn push_handles(&self, gateway: &str, token: &str, count: usize) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Out {
+            handles: Vec<String>,
+        }
+        let body = json!({"token": token, "count": count}).to_string().into_bytes();
+        let r = ok(self.call("POST", gateway, "handles".into(), None, body, vec![]).await?)?;
+        let o: Out = serde_json::from_slice(&r.body).map_err(|_| CoreError::Invalid("respuesta del relay"))?;
+        if o.handles.len() == count { Ok(o.handles) } else { Err(CoreError::Invalid("respuesta del relay")) }
+    }
+
+    /// `target` nulo elimina el aviso.
+    pub async fn set_push(&self, relay: &str, sess: &str, id: &Id32, target: Option<serde_json::Value>) -> Result<()> {
+        let (method, body) = target.map_or(("DELETE", vec![]), |t| ("PUT", t.to_string().into_bytes()));
+        ok(self.call(method, relay, format!("box/{}/push", b64(&id.0)), Some(sess.into()), body, vec![]).await?)?;
         Ok(())
     }
 

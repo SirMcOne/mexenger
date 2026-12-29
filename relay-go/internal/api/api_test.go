@@ -443,6 +443,66 @@ func TestWebSocketAuth(t *testing.T) {
 	}
 }
 
+func TestPush(t *testing.T) {
+	hits := make(chan string, 10)
+	gw := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		hits <- string(b)
+	}))
+	defer gw.Close()
+	e := start(t, func(c *Config) { c.PushGateways = []string{gw.URL} })
+	m, silent := newMailbox(), newMailbox()
+	sess := e.login(m, silent)
+	e.create(sess, m)
+	e.create(sess, silent)
+	target := js(map[string]string{"type": "gateway", "url": gw.URL, "handle": "h1"})
+	e.expect(401, "PUT", m.path()+"/push", "", target)
+	e.expect(400, "PUT", m.path()+"/push", sess, js(map[string]string{"type": "gateway", "url": "https://otra", "handle": "h"}))
+	e.expect(400, "PUT", m.path()+"/push", sess, js(map[string]string{"type": "unifiedpush", "url": "https://example.org"}))
+	e.expect(204, "PUT", m.path()+"/push", sess, target)
+	quiet := func() {
+		e.expect(201, "PUT", m.path()+"/msg/"+wire.Encode(random(16)), m.token(), random(1024), "X-Push", "none")
+	}
+	none := func() {
+		t.Helper()
+		select {
+		case h := <-hits:
+			t.Fatal("aviso inesperado", h)
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	quiet()
+	e.deposit(silent, 1024)
+	none()
+	w := e.ws(sess)
+	w.next("ready")
+	e.deposit(silent, 1024)
+	none()
+	// Confirmado por la conexión: no hay nada que avisar al cerrarla.
+	e.deposit(m, 1024)
+	for range 4 {
+		w.ack(w.next("msg"))
+	}
+	time.Sleep(50 * time.Millisecond)
+	w.c.CloseNow()
+	none()
+	// Entregado a una conexión que se corta sin confirmar: hay que avisar.
+	w = e.ws(sess)
+	w.next("ready")
+	e.deposit(m, 1024)
+	none()
+	w.c.CloseNow()
+	select {
+	case h := <-hits:
+		if h != `{"handle":"h1"}` {
+			t.Fatal(h)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("falta el aviso")
+	}
+	e.expect(204, "DELETE", m.path()+"/push", sess, nil)
+}
+
 func TestIPKey(t *testing.T) {
 	s := &Server{cfg: Config{TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}}
 	for _, c := range [][3]string{

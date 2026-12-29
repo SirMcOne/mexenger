@@ -32,4 +32,23 @@ go test ./internal/api -run '^$' -fuzz FuzzBodies -fuzztime 30s
 ## Estado
 
 Implementado: sesiones, buzones, WebSocket, log de commits, KeyPackages, límites, caducidad y purga.
-Pendiente: push y pasarela (fase 2), blobs (fase 4), ACME.
+Pendiente: blobs (fase 4) y ACME.
+
+## Avisos
+
+El relay puede despertar teléfonos sin enviar ningún dato del mensaje.
+
+- **UnifiedPush** funciona sin configurar nada. `-unifiedpush=false` lo desactiva.
+- **FCM** necesita una pasarela, que opera quien publica la app. Admítela en el relay con `-push-gateways https://push.ejemplo.org`.
+
+Para poner en marcha la pasarela, crea su clave una vez y guárdala: si cambia, los avisos fallan hasta que cada app se registre de nuevo.
+
+```bash
+openssl rand -base64 32
+```
+
+```bash
+GATEWAY_KEY='…' go run ./cmd/push-gateway -credentials cuenta-de-servicio.json
+```
+
+Escucha en `127.0.0.1:8090`: ponla detrás de un proxy con TLS. No subas el archivo de credenciales al repositorio.

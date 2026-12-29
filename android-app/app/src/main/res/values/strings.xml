@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">mexenger</string>
+    <string name="back">Volver</string>
+    <string name="cancel">Cancelar</string>
+    <string name="next">Continuar</string>
+    <string name="save">Guardar</string>
+    <string name="error_network">No hay conexión con el relay. Inténtalo de nuevo.</string>
+    <string name="error_invalid">Revisa los datos: %s no es válido.</string>
+    <string name="error_access">El relay rechazó la petición. Comprueba el código de acceso.</string>
+    <string name="error_other">Algo falló. Inténtalo de nuevo.</string>
+
+    <string name="setup_title">Crea tu identidad</string>
+    <string name="setup_text">No hay cuenta ni número de teléfono. Tu identidad vive en este dispositivo.</string>
+    <string name="setup_name">Nombre que verán tus contactos</string>
+    <string name="setup_relay">Dirección del relay</string>
+    <string name="setup_relay_hint">https://relay.ejemplo.org</string>
+    <string name="setup_code">Código de acceso (si el relay lo pide)</string>
+    <string name="setup_restore">Ya tengo una frase de recuperación</string>
+    <string name="setup_phrase">Frase de 24 palabras</string>
+    <string name="restore_note">Recuperas tu identidad, pero no los mensajes anteriores.</string>
+    <string name="restore">Recuperar</string>
+    <string name="phrase_title">Anota estas 24 palabras</string>
+    <string name="phrase_text">Son la única forma de recuperar tu identidad. Escríbelas en papel, en orden. No hagas una captura de pantalla.</string>
+    <string name="phrase_done">Ya las anoté</string>
+    <string name="check_title">Comprueba la copia</string>
+    <string name="check_word">Palabra número %d</string>
+    <string name="check_wrong">No coincide con la frase</string>
+    <string name="create">Crear identidad</string>
+
+    <string name="unreadable_title">No se pueden abrir tus mensajes</string>
+    <string name="unreadable_text">El teléfono no puede descifrar la base de datos. Reinícialo y vuelve a probar. Si continúa, puedes recuperar tu identidad con la frase. Los datos actuales se apartan, no se borran.</string>
+    <string name="unreadable_action">Apartar y empezar de nuevo</string>
+
+    <string name="chats_empty">Todavía no hay conversaciones. Invita a alguien o acepta una invitación.</string>
+    <string name="invite_new">Invitar a alguien</string>
+    <string name="invite_accept">Aceptar una invitación</string>
+    <string name="invite_text">Sirve una vez y caduca en 7 días. Envíala por un canal en el que confíes: quien la abra podrá escribirte.</string>
+    <string name="invite_share">Compartir invitación</string>
+    <string name="invite_paste">Pega aquí la invitación</string>
+    <string name="accept">Aceptar</string>
+    <string name="settings">Ajustes</string>
+    <string name="request">Solicitud</string>
+    <string name="blocked">Bloqueado</string>
+    <string name="deleted">Mensaje eliminado</string>
+    <plurals name="unread">
+        <item quantity="one">%d sin leer</item>
+        <item quantity="many">%d sin leer</item>
+        <item quantity="other">%d sin leer</item>
+    </plurals>
+
+    <string name="message_hint">Mensaje</string>
+    <string name="send">Enviar</string>
+    <string name="edit">Editar</string>
+    <string name="edited">editado</string>
+    <string name="delete">Eliminar</string>
+    <string name="delete_note">Se pedirá borrarlo también en el otro teléfono. No es posible garantizarlo.</string>
+    <string name="copy">Copiar</string>
+    <string name="resend">Reenviar</string>
+    <string name="block">Bloquear</string>
+    <string name="block_note">Dejarás de recibir sus mensajes. No se le avisará.</string>
+    <string name="unblock">Desbloquear</string>
+    <string name="request_text">%s quiere hablar contigo. No sabrá que leíste sus mensajes hasta que aceptes.</string>
+    <string name="unusable">Esta conversación necesita una invitación nueva.</string>
+    <string name="status_pending">en cola</string>
+    <string name="status_sent">enviado</string>
+    <string name="status_delivered">entregado</string>
+    <string name="status_read">leído</string>
+    <string name="status_expired">no entregado</string>
+
+    <string name="verify">Verificar identidad</string>
+    <string name="verified">Identidad verificada</string>
+    <string name="verify_text">Comparad estos números en persona o por llamada. Si coinciden, nadie está en medio.</string>
+    <string name="verify_yes">Coinciden</string>
+    <string name="verify_undo">Quitar la verificación</string>
+
+    <string name="push_title">Avisos de mensajes nuevos</string>
+    <string name="push_text">El aviso no lleva contenido ni remitente: solo despierta la app.</string>
+    <string name="push_fcm">Google (FCM)</string>
+    <string name="push_fcm_note">El más fiable. Google sabe cuándo recibes un aviso.</string>
+    <string name="push_up">UnifiedPush: %s</string>
+    <string name="push_up_note">Sin Google. Usa la aplicación de avisos que elijas.</string>
+    <string name="push_none">Sin avisos</string>
+    <string name="push_none_note">Se comprueba cada 15 minutos o más, según el ahorro de batería.</string>
+    <string name="push_rejected">Tu relay no admite este canal. Elige otro o pregunta a quien lo opera.</string>
+    <string name="your_id">Tu identificador</string>
+
+    <string name="channel_messages">Mensajes</string>
+    <string name="channel_sync">Sincronización</string>
+    <string name="new_message">Mensaje nuevo</string>
+    <string name="new_request">Quiere hablar contigo</string>
+    <plurals name="new_messages">
+        <item quantity="one">%d mensaje nuevo</item>
+        <item quantity="many">%d mensajes nuevos</item>
+        <item quantity="other">%d mensajes nuevos</item>
+    </plurals>
+</resources>

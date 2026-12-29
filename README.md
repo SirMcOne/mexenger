@@ -9,6 +9,8 @@ Mensajería local-first con cifrado de extremo a extremo. La nube transporta byt
 | [`docs/specs`](docs/specs/01-arquitectura-y-flujo-e2e.md) | Arquitectura, protocolo y modelo de amenaza |
 | [`relay-go`](relay-go/README.md) | Relay de buzones ciegos |
 | `core-rs` | Núcleo: identidad, MLS, base cifrada y sincronización |
+| `core-ffi` | API del núcleo para Kotlin |
+| [`android-app`](android-app/README.md) | App Android |
 | `cli` | Cliente de pruebas `mx` |
 
 ## Probar un chat en local

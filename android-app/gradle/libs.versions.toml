@@ -1,0 +1,30 @@
+[versions]
+agp = "8.13.2"
+kotlin = "2.2.21"
+composeBom = "2025.12.00"
+lifecycle = "2.9.4"
+work = "2.10.5"
+
+[libraries]
+activity-compose = "androidx.activity:activity-compose:1.11.0"
+compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
+compose-material3 = { module = "androidx.compose.material3:material3" }
+core-ktx = "androidx.core:core-ktx:1.17.0"
+coroutines-android = "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2"
+firebase-messaging = "com.google.firebase:firebase-messaging:25.0.1"
+jna = { module = "net.java.dev.jna:jna", version = "5.17.0" }
+lifecycle-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
+lifecycle-process = { module = "androidx.lifecycle:lifecycle-process", version.ref = "lifecycle" }
+lifecycle-viewmodel = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
+unifiedpush = "org.unifiedpush.android:connector:3.3.6"
+test-compose = { module = "androidx.compose.ui:ui-test-junit4" }
+test-manifest = { module = "androidx.compose.ui:ui-test-manifest" }
+test-robolectric = "org.robolectric:robolectric:4.16"
+test-runner = "androidx.test:runner:1.7.0"
+test-work = { module = "androidx.work:work-testing", version.ref = "work" }
+work = { module = "androidx.work:work-runtime-ktx", version.ref = "work" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

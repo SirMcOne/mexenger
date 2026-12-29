@@ -14,7 +14,13 @@ mod relay;
 pub use codec::{Id16, Id32};
 pub use engine::{
     Change, ContactState, Conversation, Engine, IncomingMessage, MessageView, Options, Profile,
-    Status, SyncSummary, TxPoint,
+    PushTarget, Status, SyncSummary, TxPoint,
 };
 pub use error::{CoreError, Result};
+
+/// Frase nueva para `Engine::create`. Permite anotarla antes de crear nada.
+pub fn generate_phrase() -> zeroize::Zeroizing<String> {
+    identity::Seed::generate().phrase()
+}
+
 pub use relay::{HttpTransport, NetError, Request, Response, Transport, WsStream};

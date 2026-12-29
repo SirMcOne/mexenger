@@ -2,9 +2,9 @@
 
 ## 1. Propósito
 
-Entrega temporal de bytes opacos y orden de commits. No tiene cuentas, contactos ni historial. Un binario Go estático con dos modos: `relay` y `push-gateway`.
+Entrega temporal de bytes opacos y orden de commits. No tiene cuentas, contactos ni historial. Dos binarios Go estáticos: `relay` y `push-gateway`.
 
-**Estado:** implementado en `relay-go/` salvo blobs (§4.5, fase 4), push (§5, fase 2) y ACME. Hasta la fase 2, `X-Push` se acepta y se ignora.
+**Estado:** implementado en `relay-go/` salvo blobs (§4.5, fase 4) y ACME.
 
 El relay ve metadatos (02 §9). No debe describirse como *zero-knowledge*.
 
@@ -135,7 +135,9 @@ Un relay autohospedado no puede tener las credenciales FCM de la app. Por eso:
 2. Registra cada handle en su relay: `{type: "gateway", url, handle}`.
 3. El relay llama a la pasarela con el handle. Esta lo descifra y envía `{"t": "ping"}`.
 
-El relay no ve el token FCM ni puede vincular buzones comparando handles. La pasarela no ve buzones. Los handles caducan a los 60 días y el cliente los renueva.
+El relay no ve el token FCM ni puede vincular buzones comparando handles. La pasarela no ve buzones. Los handles caducan a los 60 días y el cliente los renueva a los 30.
+
+La pasarela expone `POST /v1/handles` con `{token, count}` y `POST /v1/push` con `{handle}`. No guarda nada: el token va cifrado dentro del handle, con longitud fija. Limita por dispositivo, y responde `410` si el handle caducó o FCM ya no reconoce el token; el relay borra entonces ese destino. Cualquiera puede pedir handles, pero hace falta conocer el token FCM.
 
 ### 5.2 UnifiedPush
 
@@ -143,7 +145,10 @@ El relay no ve el token FCM ni puede vincular buzones comparando handles. La pas
 
 ### 5.3 Reglas
 
-- Solo se avisa si no hay WebSocket activo. Los avisos se agrupan: máximo uno cada 10 segundos por buzón.
+- Solo se avisa si no hay WebSocket activo. Los avisos se agrupan: máximo uno cada 10 segundos por buzón. Lo que llega durante la espera produce un aviso al terminar, para no perder el último.
+- Si el WebSocket se corta sin confirmar un mensaje, se avisa entonces. Una conexión muerta, por ejemplo al perder cobertura, se detecta en un minuto como máximo.
+- Un fallo temporal se reintenta a los 5 y 30 segundos. Los avisos en espera viven en memoria: tras un reinicio los cubre la sincronización periódica.
+- Un destino no admitido devuelve `400 bad_push_target`. `/v1/info` publica `push_gateways` y `unified_push`.
 - Un fallo de push nunca afecta al depósito.
 - **SSRF:** toda URL externa debe ser HTTPS y resolver a una IP pública. Se conecta a la IP validada, no se siguen redirecciones y se limitan tiempo y respuesta.
 - Las pasarelas admitidas se configuran en una lista del relay.

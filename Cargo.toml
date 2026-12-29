@@ -1,5 +1,5 @@
 [workspace]
-members = ["core-rs", "cli"]
+members = ["core-rs", "core-ffi", "cli"]
 resolver = "2"
 
 [workspace.package]

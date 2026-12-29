@@ -30,6 +30,10 @@ impl Drop for RelayProc {
 }
 
 fn relay() -> RelayProc {
+    relay_with(&[])
+}
+
+fn relay_with(extra: &[&str]) -> RelayProc {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     let bin = BIN.get_or_init(|| {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../relay-go");
@@ -44,6 +48,7 @@ fn relay() -> RelayProc {
     let child = Command::new(bin)
         .args(["-insecure-no-limits", "-internal", "", "-host", &host, "-listen", &host, "-data"])
         .arg(dir.path())
+        .args(extra)
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
@@ -612,4 +617,123 @@ async fn relay_restart_and_lost_mailboxes() {
     }
     let seen: HashMap<_, _> = a.view(c).into_iter().map(|m| (m.text.unwrap(), m.status)).collect();
     assert!(seen.contains_key("sin relay"), "{seen:?}");
+}
+
+/// Pasarela mínima: entrega handles y anota los avisos.
+fn fake_gateway() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let log = Arc::new(std::sync::Mutex::new(vec![]));
+    let out = log.clone();
+    std::thread::spawn(move || {
+        let mut n = 0;
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let (mut b, mut buf) = (vec![], [0; 4096]);
+            let body = loop {
+                let k = s.read(&mut buf).unwrap();
+                b.extend_from_slice(&buf[..k]);
+                let t = String::from_utf8_lossy(&b).to_lowercase();
+                let Some(h) = t.find("\r\n\r\n") else { continue };
+                let len: usize = t[..h].split("content-length: ").nth(1).unwrap().lines().next().unwrap().parse().unwrap();
+                if b.len() >= h + 4 + len {
+                    break String::from_utf8(b[h + 4..].to_vec()).unwrap();
+                }
+            };
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let reply = if let Some(c) = v["count"].as_u64() {
+                let hs: Vec<_> = (0..c).map(|_| { n += 1; format!("{}-{n}", v["token"].as_str().unwrap()) }).collect();
+                serde_json::json!({ "handles": hs }).to_string()
+            } else {
+                out.lock().unwrap().push(v["handle"].as_str().unwrap().into());
+                "{}".into()
+            };
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+        }
+    });
+    (url, log)
+}
+
+#[tokio::test]
+async fn push_wakes_only_for_messages() {
+    let (gw, log) = fake_gateway();
+    let r = relay_with(&["-push-gateways", &gw]);
+    let (mut a, mut b, c) = pair(&r.url, (0, 0)).await;
+    let target = |t: &str| PushTarget::Gateway { url: gw.clone(), token: t.into() };
+    let pings = || std::mem::take(&mut *log.lock().unwrap());
+    assert_eq!(b.push_accepted().unwrap(), None);
+    b.set_push(target("tok")).unwrap();
+    assert!(!b.sync().await.incomplete);
+    assert_eq!(b.push_accepted().unwrap(), Some(true));
+
+    a.say(c, "despierta");
+    a.sync().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let got = pings();
+    assert!(got.len() == 1 && got[0].starts_with("tok-"), "{got:?}");
+
+    // Acuses y claves nuevas no despiertan a nadie.
+    a.set_push(target("ana")).unwrap();
+    a.sync().await;
+    b.sync().await;
+    b.mark_read(c).unwrap();
+    b.rotate_keys(c).unwrap();
+    b.sync().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(pings(), Vec::<String>::new());
+
+    // Un token nuevo sustituye al anterior; quitarlo silencia.
+    b.set_push(target("nuevo")).unwrap();
+    b.sync().await;
+    tokio::time::sleep(Duration::from_secs(10)).await; // Intervalo del relay.
+    a.say(c, "otra vez");
+    a.sync().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let got = pings();
+    assert!(got.len() == 1 && got[0].starts_with("nuevo-"), "{got:?}");
+
+    b.set_push(PushTarget::None).unwrap();
+    b.sync().await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    a.say(c, "en silencio");
+    a.sync().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(pings(), Vec::<String>::new());
+    b.sync().await;
+    assert_eq!(b.texts(c).len(), 3);
+}
+
+#[tokio::test]
+async fn push_rejected_by_relay() {
+    let (gw, _) = fake_gateway();
+    let r = relay();
+    let (_a, mut b, _c) = pair(&r.url, (0, 0)).await;
+    b.set_push(PushTarget::Gateway { url: gw, token: "t".into() }).unwrap();
+    assert!(!b.sync().await.incomplete, "no debe reintentarse sin fin");
+    assert_eq!(b.push_accepted().unwrap(), Some(false));
+}
+
+/// Con la app recién instalada no hay buzones: la primera invitación debe
+/// abrir la conexión en vivo sin esperar a la siguiente pasada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_invitation_goes_live() {
+    let r = relay();
+    let clock = new_clock();
+    let a = Node::create("A", &r.url, &clock, 0, None);
+    let mut b = Node::create("B", &r.url, &clock, 0, None);
+    let ea = a.e.clone().unwrap();
+    let run = ea.clone();
+    let task = tokio::spawn(async move { run.run(|_| {}).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let inv = ea.create_invite().await.unwrap();
+    let c = b.accept_invite(&inv).unwrap();
+    b.say(c, "hola");
+    b.sync().await;
+    let start = std::time::Instant::now();
+    while ea.conversations().unwrap().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5), "no llega en vivo");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    task.abort();
 }

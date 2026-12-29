@@ -42,6 +42,11 @@ type Store interface {
 	PutBox(box wire.ID, sendTokenHash wire.Hash) (created bool, err error)
 	DeleteBox(box wire.ID) error
 	TouchBox(box wire.ID) error
+	// Push guarda un destino de avisos opaco. nil lo elimina.
+	SetPush(box wire.ID, target []byte) error
+	Push(box wire.ID) ([]byte, error)
+	// ClearPush solo elimina el destino si no ha cambiado.
+	ClearPush(box wire.ID, old []byte) error
 	CheckSendToken(box wire.ID, sendTokenHash wire.Hash) error
 
 	// Deposit devuelve false si ya existía un depósito idéntico.

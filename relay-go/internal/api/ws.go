@@ -31,6 +31,10 @@ type hub struct {
 	mu   sync.Mutex
 	subs map[wire.ID]map[*sub]struct{}
 	n    int
+	// loud guarda los mensajes que merecen aviso y se confiaron a una
+	// conexión. Si esta se corta sin confirmarlos, hay que avisar.
+	loud map[wire.ID]map[wire.BlobID]struct{}
+	push func(wire.ID)
 }
 
 type sub struct {
@@ -39,7 +43,9 @@ type sub struct {
 	dirty map[wire.ID]struct{}
 }
 
-func newHub() *hub { return &hub{subs: map[wire.ID]map[*sub]struct{}{}} }
+func newHub() *hub {
+	return &hub{subs: map[wire.ID]map[*sub]struct{}{}, loud: map[wire.ID]map[wire.BlobID]struct{}{}}
+}
 
 func (h *hub) len() int { h.mu.Lock(); defer h.mu.Unlock(); return h.n }
 
@@ -54,7 +60,9 @@ func (h *hub) add() *sub {
 func (h *hub) set(s *sub, boxes map[wire.ID]struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	old := s.boxes
 	h.detach(s)
+	defer h.orphans(old)
 	s.boxes = boxes
 	for id := range boxes {
 		if h.subs[id] == nil {
@@ -74,7 +82,57 @@ func (h *hub) detach(s *sub) {
 	clear(s.dirty)
 }
 
-func (h *hub) remove(s *sub) { h.mu.Lock(); defer h.mu.Unlock(); h.detach(s); h.n-- }
+func (h *hub) remove(s *sub) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.detach(s)
+	h.orphans(s.boxes)
+	h.n--
+}
+
+// orphans avisa de lo que quedó sin confirmar en buzones ya sin conexión.
+func (h *hub) orphans(boxes map[wire.ID]struct{}) {
+	for id := range boxes {
+		if len(h.subs[id]) == 0 && h.loud[id] != nil {
+			delete(h.loud, id)
+			h.push(id)
+		}
+	}
+}
+
+// alert avisa del mensaje, o lo deja a cargo de la conexión abierta.
+func (h *hub) alert(id wire.ID, blob wire.BlobID) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.subs[id]) == 0 {
+		h.push(id)
+		return
+	}
+	if h.loud[id] == nil {
+		h.loud[id] = map[wire.BlobID]struct{}{}
+	}
+	if len(h.loud[id]) < windowMsgs { // Con uno pendiente basta para avisar.
+		h.loud[id][blob] = struct{}{}
+	}
+}
+
+func (h *hub) acked(id wire.ID, blobs []wire.BlobID) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, b := range blobs {
+		delete(h.loud[id], b)
+	}
+	if len(h.loud[id]) == 0 {
+		delete(h.loud, id)
+	}
+}
+
+// active indica si alguna conexión recibirá lo que llegue al buzón.
+func (h *hub) active(id wire.ID) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs[id]) > 0
+}
 
 func (h *hub) notify(id wire.ID) {
 	h.mu.Lock()
@@ -252,6 +310,7 @@ func (c *wsConn) ack(f wire.Frame) error {
 	if err := c.s.store.Ack(box, ids); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
+	c.s.hub.acked(box, ids)
 	for _, id := range ids {
 		k := inflight{box, id}
 		c.bytes -= c.unacked[k]

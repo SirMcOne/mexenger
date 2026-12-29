@@ -1,0 +1,24 @@
+[package]
+name = "core-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+name = "mexenger"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+core-rs = { path = "../core-rs" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+uniffi = { version = "0.33", features = ["tokio"] }
+thiserror = "2"
+zeroize = "1"
+

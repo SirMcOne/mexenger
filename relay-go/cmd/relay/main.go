@@ -37,6 +37,8 @@ func run(args []string) error {
 	name := fs.String("name", "", "nombre visible")
 	cert := fs.String("tls-cert", "", "certificado TLS; sin él se espera un proxy inverso")
 	keyFile := fs.String("tls-key", "", "clave TLS")
+	gateways := fs.String("push-gateways", "", "pasarelas de avisos admitidas, separadas por comas")
+	unified := fs.Bool("unifiedpush", true, "admite destinos UnifiedPush públicos")
 	noLimits := fs.Bool("insecure-no-limits", false, "desactiva los límites de frecuencia; solo para pruebas")
 	proxies := fs.String("trusted-proxies", "", "prefijos CIDR separados por comas")
 	if err := fs.Parse(args); err != nil {
@@ -49,6 +51,12 @@ func run(args []string) error {
 		return errors.New("-tls-cert y -tls-key van juntos")
 	}
 	cfg := api.Config{Host: *host, Name: *name, AccessCode: os.Getenv("RELAY_ACCESS_CODE")}
+	cfg.UnifiedPush = *unified
+	for _, g := range strings.Split(*gateways, ",") {
+		if g = strings.TrimRight(strings.TrimSpace(g), "/"); g != "" {
+			cfg.PushGateways = append(cfg.PushGateways, g)
+		}
+	}
 	if *noLimits {
 		const n = 1 << 30
 		cfg.Limits = api.Limits{RequestsPerMinIP: n, AuthPerMinIP: n, DepositsPerMinIP: n, DepositsPerMinBox: n,

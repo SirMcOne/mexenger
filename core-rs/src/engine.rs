@@ -28,6 +28,8 @@ const MESSAGE_TTL: i64 = 14 * DAY;
 const INVITE_TTL: i64 = 7 * DAY;
 const LOG_POLL: i64 = 15 * MIN;
 const ROTATE_AFTER: i64 = 7 * DAY;
+/// Los destinos de la pasarela caducan a los 60 días.
+const PUSH_RENEW: i64 = 30 * DAY;
 /// `wait_epoch` de lo que llega a una invitación antes que su Welcome.
 const WAIT_WELCOME: i64 = i64::MAX;
 
@@ -69,6 +71,14 @@ pub struct Profile {
     pub display_name: String,
     pub relay_url: String,
     pub access_code: Option<String>,
+}
+
+/// Cómo despertar a este dispositivo. El aviso nunca lleva datos.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PushTarget {
+    None,
+    Gateway { url: String, token: String },
+    UnifiedPush { url: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,6 +411,7 @@ impl Engine {
         let ready = self.read(|c| {
             Ok(c.query_row("SELECT registered FROM own_mailboxes WHERE mailbox_id = ?", [id], |r| r.get::<_, bool>(0))?)
         })?;
+        self.kick.notify_one(); // La conexión en vivo debe incluir el buzón nuevo.
         if ready { Ok(uri) } else { Err(CoreError::Network) }
     }
 
@@ -775,6 +786,7 @@ impl Engine {
         self.process(&mut s)?;
         self.queue_control()?;
         s.soft(self.flush(net).await)?;
+        s.soft(self.register_push(net).await)?;
         s.soft(self.retire(net).await)?;
         s.queued = self.read(|c| Ok(c.query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))?))?;
         s.incomplete |= s.queued > 0
@@ -833,7 +845,7 @@ impl Engine {
             };
             match done {
                 Ok(()) => self.tx(|t| {
-                    t.execute("UPDATE own_mailboxes SET registered = 1 WHERE mailbox_id = ?", [id])?;
+                    t.execute("UPDATE own_mailboxes SET registered = 1, push_version = 0 WHERE mailbox_id = ?", [id])?;
                     Ok(())
                 })?,
                 Err(e) if is_soft(&e) => {
@@ -845,6 +857,97 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Cambia el destino de los avisos. Se aplica en la próxima pasada.
+    pub fn set_push(&self, target: PushTarget) -> Result<()> {
+        let (kind, url, token) = match &target {
+            PushTarget::None => ("none", String::new(), ""),
+            PushTarget::Gateway { url, token } => ("gateway", normalize_relay(url, self.allow_insecure)?, &**token),
+            PushTarget::UnifiedPush { url } => ("unifiedpush", url.clone(), ""),
+        };
+        self.tx(|t| {
+            t.execute(
+                "INSERT INTO push_config (singleton, kind, url, token, version) VALUES (1,?1,?2,?3,1)
+                 ON CONFLICT (singleton) DO UPDATE SET kind = ?1, url = ?2, token = ?3, version = version + 1
+                 WHERE kind <> ?1 OR url <> ?2 OR token <> ?3",
+                params![kind, url, token],
+            )?;
+            Ok(())
+        })?;
+        self.kick.notify_one();
+        Ok(())
+    }
+
+    /// Nulo si aún no se sabe; falso si el relay no admite el destino.
+    pub fn push_accepted(&self) -> Result<Option<bool>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT min(push_ok) FROM own_mailboxes, push_config
+                 WHERE kind <> 'none' AND registered = 1 AND push_version = version",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    async fn register_push(&self, net: &mut Relay) -> Result<()> {
+        let now = self.now();
+        let cfg = self.read(|c| {
+            Ok(c.query_row("SELECT kind, url, token, version FROM push_config", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
+            })
+            .optional()?)
+        })?;
+        let Some((kind, url, token, version)) = cfg else { return Ok(()) };
+        let due = self.read(|c| {
+            rows(
+                c,
+                "SELECT mailbox_id, relay_url FROM own_mailboxes WHERE registered = 1
+                 AND (push_version <> ?1 OR ?2 AND push_renew_at <= ?3) LIMIT 256",
+                params![version, kind != "none", now],
+                |r| Ok((r.get::<_, Id32>(0)?, r.get::<_, String>(1)?)),
+            )
+        })?;
+        if due.is_empty() {
+            return Ok(());
+        }
+        let mut handles = match &*kind {
+            "gateway" => net.push_handles(&url, &token, due.len()).await?,
+            _ => vec![],
+        };
+        let mut last = Ok(());
+        for (id, relay) in due {
+            let target = match &*kind {
+                "gateway" => Some(serde_json::json!({"type": kind, "url": url, "handle": handles.pop()})),
+                "unifiedpush" => Some(serde_json::json!({"type": kind, "url": url})),
+                _ => None,
+            };
+            let sess = match self.session(net, &relay).await {
+                Ok(s) => s,
+                Err(e) => {
+                    last = Err(e);
+                    continue;
+                }
+            };
+            let (ok, renew) = match net.set_push(&relay, &sess, &id, target).await {
+                Ok(()) => (true, PUSH_RENEW),
+                // Este relay no lo admite: volver a preguntar otro día.
+                Err(CoreError::Relay(400)) => (false, DAY),
+                Err(e) => {
+                    last = Err(self.note(net, &relay, e));
+                    continue;
+                }
+            };
+            self.tx(|t| {
+                t.execute(
+                    "UPDATE own_mailboxes SET push_version = ?, push_ok = ?, push_renew_at = ? WHERE mailbox_id = ?",
+                    params![version, ok, now + renew, id],
+                )?;
+                Ok(())
+            })?;
+        }
+        last
     }
 
     async fn create_logs(&self, net: &mut Relay) -> Result<()> {

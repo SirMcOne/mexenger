@@ -17,6 +17,7 @@ pub const SEQ_BASE: &str = "seq.base";
 pub const SELF_CONTACTS: &str = "self.contacts";
 pub const SELF_DEVICE: &str = "self.device";
 pub const SELF_KP: &str = "self.kp";
+pub const SELF_ARCHIVE: &str = "self.archive";
 
 pub const MAX_TEXT: usize = 32 << 10;
 const MAX_DRIFT_MS: u64 = 5 * 60 * 1000;
@@ -118,6 +119,8 @@ pub enum Author {
     /// Otro dispositivo del mismo usuario.
     Sibling,
     Peer,
+    /// Leído del archivo: ni acusa ni busca huecos.
+    Archived { own: bool, at: i64 },
 }
 
 #[derive(PartialEq, Debug)]
@@ -159,10 +162,21 @@ pub fn ingest(c: &Connection, e: &Event, by: Author, now_ms: i64) -> Result<Inge
         (DELETE, Some(b)) => Some(decode::<Delete>(b)?.target),
         _ => None,
     };
-    if by != Author::ThisDevice {
-        observe(c, now_ms, e.hlc)?;
-        track_gap(c, e, now_ms)?;
+    match by {
+        Author::ThisDevice => {}
+        Author::Archived { .. } => {
+            observe(c, now_ms, e.hlc)?;
+            c.execute(
+                "DELETE FROM gaps WHERE conv_id = ? AND device_id = ? AND seq = ?",
+                params![e.conv_id, e.author_device, e.device_seq as i64],
+            )?;
+        }
+        _ => {
+            observe(c, now_ms, e.hlc)?;
+            track_gap(c, e, now_ms)?;
+        }
     }
+    let now_ms = if let Author::Archived { at, .. } = by { at.clamp(0, now_ms) } else { now_ms };
     c.execute(
         "INSERT INTO events (event_id, conv_id, author_user, author_device, device_seq, hlc, order_key,
                              type, target_id, body, received_at)
@@ -179,8 +193,8 @@ pub fn ingest(c: &Connection, e: &Event, by: Author, now_ms: i64) -> Result<Inge
                 e.event_id, e.conv_id, e.author_user, order_key(e),
                 match by {
                     Author::ThisDevice => "pending",
-                    Author::Sibling => "sent",
-                    Author::Peer => "received",
+                    Author::Sibling | Author::Archived { own: true, .. } => "sent",
+                    Author::Peer | Author::Archived { .. } => "received",
                 },
                 now_ms
             ],

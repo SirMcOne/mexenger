@@ -61,6 +61,24 @@ mx --db alicia.db approve "<código>"
 
 `mx --db alicia.db devices` los lista, y `revoke Portátil` lo quita. En Android está en Ajustes, Dispositivos.
 
+## Copia de seguridad
+
+Guarda contactos y mensajes, cifrados, en una carpeta, un servicio compatible con S3 o un WebDAV como Nextcloud:
+
+```bash
+mx --db alicia.db backup webdav https://nube.example/remote.php/dav/files/alicia/mexenger --user alicia
+```
+
+`backup dir` y `backup s3` son las otras opciones; `backup status`, `now` y `off` la gestionan. Los dispositivos vinculados la usan sin configurar nada.
+
+Para recuperarlo todo en un equipo nuevo, crea la identidad con la frase:
+
+```bash
+mx --db nueva.db init --name Alicia --relay http://127.0.0.1:8080 --restore
+```
+
+Y repite la orden `backup` con `--db nueva.db`: detecta la copia, pide la frase y la lee. Cada conversación continúa cuando el contacto se conecta. En Android está en Ajustes, Copia de seguridad.
+
 ## Pruebas
 
 ```bash

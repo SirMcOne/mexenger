@@ -1,5 +1,6 @@
 //! Cliente del relay: transporte sustituible y operaciones de la API.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,15 +22,17 @@ const MAX_RESPONSE: usize = 8 << 20;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Request {
-    pub method: &'static str,
+    pub method: Cow<'static, str>,
     pub url: String,
     pub bearer: Option<String>,
-    pub headers: Vec<(&'static str, String)>,
+    pub headers: Vec<(Cow<'static, str>, String)>,
     pub body: Vec<u8>,
 }
+#[derive(Default)]
 pub struct Response {
     pub status: u16,
     pub retry_after: Option<u64>,
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 /// La petición pudo o no llegar al relay.
@@ -78,11 +81,12 @@ impl Transport for HttpTransport {
             b = b.bearer_auth(t);
         }
         for (k, v) in &r.headers {
-            b = b.header(*k, v);
+            b = b.header(&**k, v);
         }
         let mut resp = b.send().await.map_err(|_| NetError)?;
         let status = resp.status().as_u16();
         let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
+        let headers = resp.headers().iter().filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string()))).collect();
         let mut body = Vec::new();
         while let Some(c) = resp.chunk().await.map_err(|_| NetError)? {
             if body.len() + c.len() > MAX_RESPONSE {
@@ -90,7 +94,7 @@ impl Transport for HttpTransport {
             }
             body.extend_from_slice(&c);
         }
-        Ok(Response { status, retry_after, body })
+        Ok(Response { status, retry_after, headers, body })
     }
 
     async fn connect(&self, url: &str) -> std::result::Result<Box<dyn WsStream>, NetError> {
@@ -209,7 +213,7 @@ impl Relay {
         headers: Vec<(&'static str, String)>,
     ) -> Result<Response> {
         let url = format!("{relay}/v1/{path}");
-        self.t.send(Request { method, url, bearer, headers, body }).await.map_err(|_| CoreError::Network)
+        self.t.send(Request { method: method.into(), url, bearer, headers: headers.into_iter().map(|(k, v)| (k.into(), v)).collect(), body }).await.map_err(|_| CoreError::Network)
     }
 
     /// Devuelve una sesión que cubre todos los buzones, y la renueva si no.

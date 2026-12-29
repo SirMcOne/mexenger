@@ -57,11 +57,12 @@ private const val INVITE = "invite"
 private const val ACCEPT = "accept"
 private const val SETTINGS = "settings"
 private const val DEVICES = "devices"
+private const val BACKUP = "backup"
 
 /** Navegación mínima: una pantalla fija o el identificador de una conversación. */
 @Composable
 fun Home(app: App, core: Core, request: MutableStateFlow<MainActivity.Request?>, revoked: Boolean) {
-    var screen by rememberSaveable { mutableStateOf(LIST) }
+    var screen by rememberSaveable { mutableStateOf(if (app.session.recovering != null) BACKUP else LIST) }
     var link by rememberSaveable { mutableStateOf("") }
     val pending by request.collectAsStateWithLifecycle()
     LaunchedEffect(pending) {
@@ -76,7 +77,10 @@ fun Home(app: App, core: Core, request: MutableStateFlow<MainActivity.Request?>,
         request.value = null
     }
     val chats by remember(core) { core.conversationsFlow() }.collectAsStateWithLifecycle(null)
-    val back = { screen = if (screen == DEVICES) SETTINGS else LIST }
+    val back = {
+        app.session.recovering = null
+        screen = if (screen == DEVICES || screen == BACKUP) SETTINGS else LIST
+    }
     BackHandler(screen != LIST, back)
     when (screen) {
         LIST -> Chats(chats, revoked) { screen = it }
@@ -85,7 +89,8 @@ fun Home(app: App, core: Core, request: MutableStateFlow<MainActivity.Request?>,
             link = ""
             screen = it
         }
-        SETTINGS -> Settings(app, core, back) { screen = DEVICES }
+        SETTINGS -> Settings(app, core, revoked, back) { screen = it }
+        BACKUP -> Backup(app.session, core, back)
         DEVICES -> Devices(core, back)
         else -> chats?.find { it.convId == screen }?.let { Chat(app, core, it, revoked, back) }
     }
@@ -162,7 +167,7 @@ private fun Accept(core: Core, link: String, back: () -> Unit, open: (String) ->
 }
 
 @Composable
-private fun Settings(app: App, core: Core, back: () -> Unit, devices: () -> Unit) {
+private fun Settings(app: App, core: Core, revoked: Boolean, back: () -> Unit, open: (String) -> Unit) {
     val actions = rememberActions()
     val push = app.push
     var mode by remember { mutableStateOf(push.mode) }
@@ -181,8 +186,14 @@ private fun Settings(app: App, core: Core, back: () -> Unit, devices: () -> Unit
         Form(padding) {
             ListItem(
                 headlineContent = { Text(stringResource(R.string.devices)) },
-                modifier = Modifier.clickable(onClick = devices),
+                modifier = Modifier.clickable { open(DEVICES) },
             )
+            if (!revoked) {
+                ListItem(
+                    headlineContent = { Text(stringResource(R.string.backup)) },
+                    modifier = Modifier.clickable { open(BACKUP) },
+                )
+            }
             HorizontalDivider()
             Text(stringResource(R.string.push_title), style = MaterialTheme.typography.titleMedium)
             Text(stringResource(R.string.push_text))
@@ -205,7 +216,7 @@ private fun Settings(app: App, core: Core, back: () -> Unit, devices: () -> Unit
 }
 
 @Composable
-private fun Option(title: String, note: Int, selected: Boolean, onClick: () -> Unit) {
+internal fun Option(title: String, note: Int, selected: Boolean, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton, onClick = onClick).padding(vertical = 8.dp),
         Arrangement.spacedBy(12.dp),

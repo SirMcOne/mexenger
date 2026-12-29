@@ -23,6 +23,11 @@ pub enum MxException {
     Network,
     #[error("Dato no válido: {what}")]
     Invalid { what: String },
+    #[error("Copia de seguridad: {what}")]
+    Storage { what: String },
+    /// Allí ya hay una copia de esta identidad: hace falta la frase.
+    #[error("Hace falta la frase de recuperación")]
+    PhraseNeeded,
     #[error("El relay respondió {status}")]
     Relay { status: u16 },
     #[error("Error interno: {what}")]
@@ -38,6 +43,8 @@ impl From<CoreError> for MxException {
             CoreError::NotFound => Self::NotFound,
             CoreError::Network => Self::Network,
             CoreError::Invalid(w) => Self::Invalid { what: w.into() },
+            CoreError::Storage(w) => Self::Storage { what: w.into() },
+            CoreError::PhraseNeeded => Self::PhraseNeeded,
             CoreError::Relay(status) => Self::Relay { status },
             e => Self::Internal { what: e.to_string() },
         }
@@ -66,6 +73,8 @@ pub struct Conversation {
     pub contact: ContactState,
     pub verified: bool,
     pub usable: bool,
+    /// Recuperada: espera a que el contacto se conecte.
+    pub rejoining: bool,
     pub last_text: Option<String>,
     pub unread: u32,
 }
@@ -120,6 +129,8 @@ pub enum Change {
     Messages { conv_id: String },
     /// Dispositivos propios o estado de este.
     Devices,
+    /// Estado de la copia de seguridad.
+    Archive,
     /// Se perdieron avisos: hay que releerlo todo.
     All,
 }
@@ -128,6 +139,24 @@ pub enum PushTarget {
     None,
     Gateway { url: String, token: String },
     UnifiedPush { url: String },
+}
+/// Lugar de la copia de seguridad, con sus credenciales.
+#[derive(uniffi::Enum)]
+pub enum Storage {
+    S3 { endpoint: String, region: String, bucket: String, prefix: String, access_key: String, secret_key: String },
+    WebDav { url: String, user: String, password: String },
+}
+#[derive(uniffi::Record)]
+pub struct ArchiveStatus {
+    /// Nulo si no hay copia de seguridad.
+    pub location: Option<String>,
+    pub last_upload_at: Option<i64>,
+    pub pending: u32,
+    /// Aún no terminó de leer lo que había guardado.
+    pub restoring: bool,
+    /// Partes que faltan o no se pueden leer.
+    pub missing: u32,
+    pub error: Option<String>,
 }
 /// Recibe el resultado de cada sincronización de `Core.run`.
 #[uniffi::export(with_foreign)]
@@ -261,6 +290,7 @@ impl Core {
             },
             verified: c.verified,
             usable: c.usable,
+            rejoining: c.rejoining,
             last_text: c.last_text,
             unread: c.unread,
         })
@@ -313,6 +343,21 @@ impl Core {
             PushTarget::UnifiedPush { url } => core_rs::PushTarget::UnifiedPush { url },
         })?)
     }
+    pub fn archive_status(&self) -> Result<ArchiveStatus> {
+        let s = self.0.archive_status()?;
+        Ok(ArchiveStatus {
+            location: s.storage.map(|s| s.1),
+            last_upload_at: s.last_upload_at,
+            pending: s.pending,
+            restoring: s.restoring,
+            missing: s.missing,
+            error: s.error,
+        })
+    }
+    /// Deja de guardar copias en todos los dispositivos. No borra lo subido.
+    pub fn disable_archive(&self) -> Result<()> {
+        Ok(self.0.disable_archive()?)
+    }
     /// Nulo si aún no se sabe; falso si el relay no admite el destino.
     pub fn push_accepted(&self) -> Result<Option<bool>> {
         Ok(self.0.push_accepted()?)
@@ -335,6 +380,25 @@ impl Core {
     pub async fn sync_once(&self) -> Result<SyncSummary> {
         Ok(self.0.sync_once().await?.into())
     }
+    /// Comprueba el lugar y activa la copia. `PhraseNeeded` si ya hay una de
+    /// esta identidad: con la frase, se recupera.
+    pub async fn set_archive(&self, storage: Storage, phrase: Option<String>) -> Result<()> {
+        let phrase = phrase.map(Zeroizing::new);
+        let storage = match storage {
+            Storage::S3 { endpoint, region, bucket, prefix, access_key, secret_key } => {
+                core_rs::Storage::S3 { endpoint, region, bucket, prefix, access_key, secret_key }
+            }
+            Storage::WebDav { url, user, password } => core_rs::Storage::WebDav { url, user, password },
+        };
+        Ok(self.0.set_archive(storage, phrase.as_ref().map(|p| p.as_str())).await?)
+    }
+    pub async fn archive_now(&self) -> Result<()> {
+        Ok(self.0.archive_now().await?)
+    }
+    /// Llamar tras `sync_once` en segundo plano; `run` ya lo hace.
+    pub async fn archive_if_due(&self) -> Result<()> {
+        Ok(self.0.archive_if_due().await?)
+    }
     /// Conexión en vivo. Solo termina si falla el almacenamiento o si se
     /// cancela la corrutina.
     pub async fn run(&self, listener: Arc<dyn SyncListener>) -> Result<()> {
@@ -352,6 +416,7 @@ impl Changes {
         match self.0.lock().await.recv().await {
             Ok(core_rs::Change::Conversations) => Some(Change::Conversations),
             Ok(core_rs::Change::Devices) => Some(Change::Devices),
+            Ok(core_rs::Change::Archive) => Some(Change::Archive),
             Ok(core_rs::Change::Messages(c)) => Some(Change::Messages { conv_id: c.to_string() }),
             Err(broadcast::error::RecvError::Lagged(_)) => Some(Change::All),
             Err(broadcast::error::RecvError::Closed) => None,

@@ -72,6 +72,7 @@ class Actions(private val scope: CoroutineScope, private val res: Resources, val
     fun <T> run(then: (T) -> Unit = {}, block: suspend () -> T) {
         if (busy) return
         busy = true
+        snackbar.currentSnackbarData?.dismiss()
         launch(then, block).invokeOnCompletion { busy = false }
     }
 
@@ -93,6 +94,7 @@ class Actions(private val scope: CoroutineScope, private val res: Resources, val
         val text = when (e) {
             is MxException.Network -> res.getString(R.string.error_network)
             is MxException.Invalid -> res.getString(R.string.error_invalid, e.what)
+            is MxException.Storage -> res.getString(R.string.error_storage, e.what)
             is MxException.Relay -> res.getString(R.string.error_access)
             else -> res.getString(R.string.error_other)
         }

@@ -11,7 +11,12 @@ use crate::error::{mls, CoreError, Result};
 use crate::mls::MlsCodec;
 
 /// Migraciones propias, en orden. `user_version` indica cuántas se aplicaron.
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql"), include_str!("002_push.sql"), include_str!("003_devices.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("002_push.sql"),
+    include_str!("003_devices.sql"),
+    include_str!("004_archive.sql"),
+];
 
 pub struct Db {
     pub conn: Connection,

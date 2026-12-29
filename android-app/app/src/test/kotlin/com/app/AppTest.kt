@@ -22,6 +22,7 @@ import com.app.core.DeviceStatus
 import com.app.core.createCore
 import com.app.core.generatePhrase
 import com.app.core.Notice
+import com.app.core.Storage
 import com.app.core.linkCore
 import com.app.data.DbKey
 import com.google.zxing.BinaryBitmap
@@ -164,6 +165,57 @@ class AppTest {
         wait("Bruno") // Conserva lo que ya tenía.
         ui.onNodeWithText("Invitar a alguien").assertDoesNotExist()
         alicia.close()
+        bruno.close()
+    }
+
+    /** Se pierde el teléfono: la frase y la copia lo devuelven todo. */
+    @Test
+    fun recoversFromPhraseAndBackup() = TestDav().use { dav ->
+        val phrase = generatePhrase()
+        val lost = createCore(File(relay.dir, "a.db").path, ByteArray(32), "Alicia", "Viejo", relay.url, null, phrase, true)
+        val bruno = core("Bruno")
+        val conv = bruno.acceptInvite(runBlocking { lost.createInvite() })
+        until(bruno, lost) { lost.conversations().isNotEmpty() }
+        lost.acceptContact(conv)
+        bruno.sendText(conv, "nos vemos el jueves")
+        until(bruno, lost) { lost.messages(conv, null, 10u).any { it.text == "nos vemos el jueves" } }
+        runBlocking {
+            lost.setArchive(Storage.WebDav(dav.url, "ana", "clave"), null)
+            lost.archiveNow()
+        }
+        lost.close()
+
+        wait("Crea tu identidad")
+        ui.type("Nombre que verán tus contactos", "Alicia")
+        ui.type("Dirección del relay", relay.url)
+        ui.onNodeWithText("Ya tengo una frase de recuperación").performScrollTo().performClick()
+        ui.type("Frase de 24 palabras", phrase)
+        ui.onNode(hasText("Recuperar") and hasClickAction()).performScrollTo().performClick()
+
+        // La copia se pide enseguida y no hay que repetir la frase.
+        wait("Indica dónde guardabas")
+        ui.type("Dirección de la carpeta", dav.url)
+        ui.type("Usuario", "ana")
+        ui.type("Contraseña", "mal")
+        ui.onNodeWithText("Comprobar y activar").performScrollTo().performClick()
+        wait("rechazó las credenciales")
+        ui.type("Contraseña", "clave")
+        shot("10-recuperar")
+        ui.onNodeWithText("Comprobar y activar").performScrollTo().performClick()
+        wait("Todo está guardado.")
+        shot("11-copia")
+        tap("Volver")
+        tap("Volver")
+        wait("nos vemos el jueves")
+        tap("Bruno")
+        wait("Esperando a que Bruno")
+        shot("12-esperando")
+
+        // Bruno se conecta y la conversación continúa sin otra invitación.
+        until(bruno) { ui.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(hasSetTextAction()).performTextInput("he vuelto")
+        ui.onNodeWithText("Enviar").performClick()
+        until(bruno) { bruno.messages(conv, null, 10u).any { it.text == "he vuelto" } }
         bruno.close()
     }
 

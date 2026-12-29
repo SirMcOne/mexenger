@@ -23,6 +23,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.app.R
@@ -55,7 +57,8 @@ fun Setup(session: Session, model: SetupModel = viewModel()) {
 
     var device by rememberSaveable { mutableStateOf(Build.MODEL.orEmpty()) }
 
-    fun create(phrase: String) = actions.run { session.create(phrase, name, relay.trim(), code.trim().ifEmpty { null }) }
+    fun create(phrase: String, restored: Boolean) =
+        actions.run { session.create(phrase, name, relay.trim(), code.trim().ifEmpty { null }, restored) }
 
     val title = when (model.step) {
         SetupModel.Step.PROFILE -> R.string.setup_title
@@ -70,8 +73,8 @@ fun Setup(session: Session, model: SetupModel = viewModel()) {
                 SetupModel.Step.PROFILE -> {
                     Text(stringResource(R.string.setup_text))
                     Field(name, { name = it }, R.string.setup_name, KeyboardOptions(KeyboardCapitalization.Words))
-                    Field(relay, { relay = it }, R.string.setup_relay, uri, stringResource(R.string.setup_relay_hint))
-                    Field(code, { code = it }, R.string.setup_code, secret)
+                    Field(relay, { relay = it }, R.string.setup_relay, uriKeyboard, stringResource(R.string.setup_relay_hint))
+                    Field(code, { code = it }, R.string.setup_code, secretKeyboard)
                     val ready = name.isNotBlank() && relay.isNotBlank()
                     Wide(R.string.next, ready) { model.step = SetupModel.Step.PHRASE }
                     TextButton({ model.step = SetupModel.Step.RESTORE }, enabled = ready) {
@@ -85,17 +88,17 @@ fun Setup(session: Session, model: SetupModel = viewModel()) {
                     Words(model.phrase)
                     Wide(R.string.phrase_done) { model.step = SetupModel.Step.CHECK }
                 }
-                SetupModel.Step.CHECK -> Check(model, !actions.busy) { create(model.phrase.joinToString(" ")) }
+                SetupModel.Step.CHECK -> Check(model, !actions.busy) { create(model.phrase.joinToString(" "), false) }
                 SetupModel.Step.LINK -> {
                     Text(stringResource(R.string.link_intro))
                     Field(device, { device = it }, R.string.setup_device, KeyboardOptions(KeyboardCapitalization.Words))
-                    Field(relay, { relay = it }, R.string.setup_relay, uri, stringResource(R.string.setup_relay_hint))
-                    Field(code, { code = it }, R.string.setup_code, secret)
+                    Field(relay, { relay = it }, R.string.setup_relay, uriKeyboard, stringResource(R.string.setup_relay_hint))
+                    Field(code, { code = it }, R.string.setup_code, secretKeyboard)
                     Wide(R.string.link_action, !actions.busy && device.isNotBlank() && relay.isNotBlank()) {
                         actions.run { session.link(device, relay.trim(), code.trim().ifEmpty { null }) }
                     }
                 }
-                SetupModel.Step.RESTORE -> Restore(!actions.busy, ::create)
+                SetupModel.Step.RESTORE -> Restore(!actions.busy) { create(it, true) }
             }
         }
     }
@@ -127,7 +130,7 @@ private fun Check(model: SetupModel, enabled: Boolean, onDone: () -> Unit) {
             supportingText = {
                 if (v.isNotEmpty() && !model.phrase[at].startsWith(v)) Text(stringResource(R.string.check_wrong))
             },
-            keyboardOptions = secret, singleLine = true,
+            keyboardOptions = secretKeyboard, singleLine = true,
         )
     }
     val ok = model.asked.withIndex().all { (i, at) -> typed[i].value.trim().lowercase() == model.phrase[at] }
@@ -139,13 +142,18 @@ private fun Restore(enabled: Boolean, onDone: (String) -> Unit) {
     Secure()
     var phrase by remember { mutableStateOf("") }
     Text(stringResource(R.string.restore_note))
-    OutlinedTextField(
-        phrase, { phrase = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.setup_phrase)) },
-        keyboardOptions = secret, minLines = 4,
-    )
-    val words = phrase.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    PhraseField(phrase) { phrase = it }
+    val words = wordsOf(phrase)
     Wide(R.string.restore, enabled && words.size == 24) { onDone(words.joinToString(" ")) }
 }
+
+@Composable
+internal fun PhraseField(value: String, onChange: (String) -> Unit) = OutlinedTextField(
+    value, onChange, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.setup_phrase)) },
+    keyboardOptions = secretKeyboard, minLines = 4,
+)
+
+internal fun wordsOf(phrase: String) = phrase.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
 
 @Composable
 fun Unreadable(session: Session) {
@@ -158,16 +166,19 @@ fun Unreadable(session: Session) {
     }
 }
 
-private val uri = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false)
+internal val uriKeyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false)
 
 /** El teclado no debe aprender estas palabras ni sugerirlas. */
-private val secret = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false)
+internal val secretKeyboard = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false)
 
 @Composable
-private fun Field(value: String, onChange: (String) -> Unit, label: Int, keyboard: KeyboardOptions, hint: String? = null) =
+internal fun Field(
+    value: String, onChange: (String) -> Unit, label: Int, keyboard: KeyboardOptions, hint: String? = null, hidden: Boolean = false,
+) =
     OutlinedTextField(
         value, onChange, Modifier.fillMaxWidth(), label = { Text(stringResource(label)) },
         placeholder = hint?.let { { Text(it) } }, keyboardOptions = keyboard, singleLine = true,
+        visualTransformation = if (hidden) PasswordVisualTransformation() else VisualTransformation.None,
     )
 
 @Composable

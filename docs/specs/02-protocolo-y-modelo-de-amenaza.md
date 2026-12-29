@@ -2,7 +2,7 @@
 
 Los términos DEBE y NO DEBE son normativos.
 
-**Estado:** `core-rs` implementa el chat 1-a-1 con hasta 5 dispositivos por usuario. Pendiente: reserva en el relay (§3.3), grupos, reinicio de grupo (§4.3), `rejoin`, adjuntos (§7) y archivo BYOS (§8).
+**Estado:** `core-rs` implementa el chat 1-a-1 con hasta 5 dispositivos por usuario y el archivo BYOS (§8). Pendiente: reserva en el relay (§3.3), grupos, reinicio de grupo (§4.3) y adjuntos (§7).
 
 ## 1. Convenciones
 
@@ -64,7 +64,7 @@ Para añadir a un hermano desconectado, cada dispositivo reserva a cada uno de l
 1. Un administrador firma una `DeviceList` sin el dispositivo. Desde ese momento ya no le envía nada.
 2. Se elimina de `self_sync` y de todas las conversaciones por reconciliación.
 3. El revocado, al leerlo, borra sus buzones y KeyPackages, y conserva los mensajes en modo de lectura.
-4. Pendiente (fase 4): rotar la clave de archivo (§8) y pedir el cambio de credenciales BYOS.
+4. Se crea otra clave de archivo (§8). El revocado borra las suyas y las credenciales, pero pudo copiarlas: la app pide cambiar la contraseña del almacenamiento.
 
 Lo ya descifrado en el dispositivo perdido no se puede recuperar ni borrar a distancia de forma garantizada. Hasta que un contacto aplica el commit, sus mensajes aún llegan al revocado: normalmente segundos, o hasta que ese contacto se conecte. El revocado conserva direcciones de buzones a las que puede enviar basura, que se descarta.
 
@@ -177,7 +177,7 @@ kind     = "mls" | "welcome" | "link" | "rejoin" | "log-hint"
 - `welcome` lleva el nombre de quien invita, el Welcome (con el árbol MLS incluido), los buzones de los miembros y una lista de dispositivos por usuario. Entre dispositivos propios incluye además el contacto y los nombres de los dispositivos; solo se acepta si MLS confirma que lo envía uno propio. Si no cabe, el contenido va en un blob cifrado.
 - HPKE no autentica al emisor. La autenticidad procede de MLS o, en `rejoin`, de la firma de `IK`.
 - `log-hint` está vacío e indica que se consulte el log. No está autenticado: solo provoca una lectura, como máximo una cada 10 segundos y conversación. Si llega antes, se aplaza en lugar de descartarse.
-- `rejoin` contiene `{conv_id, device_list, bundle, issued_at, nonce}`. Se rechaza si tiene más de 14 días o se repite el nonce.
+- `rejoin` contiene una invitación (§3.2) firmada, con un buzón y un KeyPackage distintos para cada dispositivo del contacto. Vale 16 días. Se rechaza si su `IK` no es la del contacto de ese buzón, si su `DeviceList` no es posterior a la conocida o si ya se atendió. Se ignora si el contacto no está aceptado.
 
 ## 6. Eventos
 
@@ -213,6 +213,7 @@ Un HLC más de 5 minutos por delante del reloj local no hace avanzar el reloj pr
 | `conv.leave`, `device.list`, `address.update`, `kp.pool` | Control |
 | `seq.base` | `{from}`: el autor no reenviará a ese dispositivo nada anterior |
 | `self.contacts` | Solo en `self_sync`. Estado y verificación por separado; gana la marca de tiempo mayor |
+| `self.archive` | Solo en `self_sync`. Claves de archivo (unión) y lugar (gana la marca de tiempo mayor) |
 | `self.device`, `self.kp` | Solo en `self_sync`: nombre del dispositivo y KeyPackages reservados |
 
 Un evento que llega antes que su objetivo se guarda y se aplica después. Al procesar un borrado se vacía el contenido del mensaje y sus ediciones, y se elimina el adjunto local. Es una petición a clientes honestos, no una garantía.
@@ -239,19 +240,33 @@ Un evento que llega antes que su objetivo se guarda y se aplica después. Al pro
 ```text
 mexenger/v1/{archive_id}/
 ├── keys/{ak_id}                     # Clave de archivo sellada a RK_pub
-├── log/{device_tag}/{seq:016}.seg   # Eventos, inmutable
-└── media/{media_tag}                # Adjuntos
+└── log/{tag}/{seq:016}.seg          # Segmentos de un dispositivo, inmutables
 ```
 
-- `AK` es aleatoria y tiene versión. Se comparte por `self_sync` y se sella con HPKE a `RK_pub`; por eso rotarla no exige introducir la frase.
-- `archive_id` se deriva de `RK_pub`. Las etiquetas son HMAC bajo una clave derivada de la primera `AK`, sin identificadores reales.
-- Cada segmento usa XChaCha20-Poly1305 con clave derivada de `AK`, nonce aleatorio y AAD `{archive_id, device_tag, seq, ak_id, prev_hash}`.
-- Un dispositivo solo escribe en su carpeta. No hay archivos compartidos que sobrescribir.
-- Sube los eventos que tenga y no haya visto en segmentos ajenos. Los duplicados son inocuos.
-- `self_sync` anuncia la última secuencia y hash por dispositivo para detectar retrocesos. Tras perder todos los dispositivos, un archivo antiguo pero íntegro no puede distinguirse del más reciente.
-- Los borrados se aplican compactando segmentos: primero se sube el sustituto y se anuncia, luego se elimina el original. El versionado del proveedor puede conservar copias.
-- Contactos y buzones ajenos se archivan como eventos `self.*`, necesarios para `rejoin`.
-- **Nunca** se archivan estado MLS, `IK`, `DK` ni claves de buzón.
+`archive_id` y `tag` son hashes de `RK_pub` y, el segundo, del `device_id`. Ni el proveedor ni los contactos conocen `RK_pub`; los dispositivos propios sí, y así encuentran las carpetas de los demás.
+
+**Claves.** `AK` es aleatoria. Cada una se sella con HPKE a `RK_pub`, así que crear otra no exige la frase, y abrirlas sin ningún dispositivo solo exige la frase. Se cifra con la más reciente y se conservan todas. Se crea una nueva al recuperar la cuenta y al revocar un dispositivo. Claves, lugar y credenciales se comparten con `self.archive`; una carpeta local no se comparte.
+
+**Segmentos.** `0x01 || ak_id || nonce (24 B) || XChaCha20-Poly1305`, con clave derivada de `AK` y AAD `{archive_id, tag, seq, ak_id}`. El contenido se rellena con Padmé (mínimo 4 KiB) e incluye:
+
+- eventos `message.*`, con su hora de recepción y si se entregaron o leyeron;
+- los contactos a los que se refieren esos eventos, con su `DeviceList` y sus buzones: cada segmento se entiende por sí solo;
+- los demás segmentos vigentes de la carpeta y la `DeviceList` propia.
+
+**Nunca** se archivan estado MLS, `IK`, `DK` ni claves de buzón.
+
+**Escritura.** Cada dispositivo escribe solo en su carpeta lo que no haya leído en la de otro; los duplicados son inocuos. Los bytes cifrados se guardan en la base antes de subirlos, de modo que un reintento escribe lo mismo. Se agrupa hasta 5 minutos o 200 mensajes; lo demás, hasta una hora.
+
+**Mantenimiento.**
+
+- Un borrado rehace el segmento que contenía el mensaje: primero se sube el sustituto y después se elimina el original. El versionado del proveedor puede conservar copias.
+- Con 32 segmentos pequeños, se funden.
+- Una vez al día se compara la carpeta con lo anotado y se repone lo que falte.
+- La carpeta de un dispositivo perdido o revocado se copia a la propia. Solo se elimina si se leyó entera.
+
+**Recuperación.** Con la frase se abren las claves y se leen todas las carpetas. Un segmento ausente o dañado no impide leer el resto, y se avisa. Una vez perdidos todos los dispositivos, no se puede detectar que falten los **últimos** segmentos: un archivo antiguo pero íntegro parece el más reciente.
+
+Tras leer, el dispositivo emite una `DeviceList` posterior a la archivada y envía `rejoin` (§5) a cada contacto aceptado. Mientras no haya respuesta, lo repite a los 2, 4 y 8 días y después cada 14, hasta 8 veces en total.
 
 ## 9. Modelo de amenaza
 
@@ -261,7 +276,8 @@ mexenger/v1/{archive_id}/
 |---|---|---|
 | Red | Contenido y rutas (TLS) | IP del relay, volumen, horarios |
 | Relay malicioso | Contenido, nombres, identidades, `group_id` MLS | IP, horarios, tamaño por rangos, retener o borrar mensajes |
-| Proveedor BYOS | Contenido, contactos | Tamaño, horarios, cuenta, borrar datos |
+| Proveedor BYOS | Contenido, contactos | Tamaño aproximado, horarios, número de dispositivos, cuenta, borrar datos o devolver una copia antigua |
+| Ladrón de la frase | — | Identidad y, si accede al almacenamiento, contactos e historial. Los contactos ven el aviso de dispositivo nuevo |
 | Google (FCM) | Contenido, emisor, buzón | Que esta app recibió un aviso y cuándo |
 | Pasarela push | Contenido y buzón | Token FCM, relay y horario |
 | Contacto malicioso | Otras conversaciones | Lo que recibe, capturas, reenvíos |

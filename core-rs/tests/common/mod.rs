@@ -2,11 +2,12 @@
 //! Necesita Go para compilar el relay.
 #![allow(dead_code)] // Cada prueba usa una parte.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -71,6 +72,41 @@ pub struct Net {
     pub duplicate: AtomicU64,
     /// Contesta 201 a los depósitos sin entregarlos: pérdida silenciosa.
     pub swallow: AtomicBool,
+    /// Lo que guarda `https://dav.test`, compartible entre nodos.
+    pub dav: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    pub dav_down: AtomicBool,
+}
+
+/// WebDAV mínimo en memoria. Las carpetas existen siempre.
+fn dav(files: &Mutex<BTreeMap<String, Vec<u8>>>, r: Request) -> Response {
+    let path = r.url.strip_prefix("https://dav.test").unwrap().to_string();
+    let mut f = files.lock().unwrap();
+    let (status, body) = match &*r.method {
+        "PUT" => (f.insert(path, r.body).map_or(201, |_| 204), vec![]),
+        "GET" => f.get(&path).map_or((404, vec![]), |b| (200, b.clone())),
+        "DELETE" => (if f.remove(&path).is_some() { 204 } else { 404 }, vec![]),
+        "MKCOL" => (201, vec![]),
+        "PROPFIND" => {
+            let mut hrefs = BTreeSet::from([path.clone()]);
+            for k in f.keys().filter(|k| k.starts_with(&path) && **k != path) {
+                let rest = &k[path.len()..];
+                hrefs.insert(format!("{path}{}", rest.split_inclusive('/').next().unwrap()));
+            }
+            let item = |h: &String| {
+                let kind = if h.ends_with('/') { "<D:collection/>" } else { "" };
+                let len = f.get(h).map_or(0, Vec::len);
+                format!(
+                    "<D:response><D:href>{h}</D:href><D:propstat><D:prop><D:resourcetype>{kind}</D:resourcetype>\
+                     <D:getcontentlength>{len}</D:getcontentlength><D:getlastmodified>Fri, 01 May 2026 22:39:47 GMT</D:getlastmodified>\
+                     </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                )
+            };
+            let x: String = hrefs.iter().map(item).collect();
+            (207, format!("<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">{x}</D:multistatus>").into_bytes())
+        }
+        m => panic!("WebDAV: {m}"),
+    };
+    Response { status, body, ..Default::default() }
 }
 impl Net {
     pub fn roll(&self, pct: &AtomicU64) -> bool {
@@ -86,9 +122,16 @@ pub struct Faulty(HttpTransport, Arc<Net>);
 impl Transport for Faulty {
     async fn send(&self, r: Request) -> std::result::Result<Response, NetError> {
         let n = &self.1;
+        if r.url.starts_with("https://dav.test") {
+            if n.dav_down.load(SeqCst) || n.roll(&n.lose_request) {
+                return Err(NetError);
+            }
+            let resp = dav(&n.dav, r);
+            return if n.roll(&n.lose_response) { Err(NetError) } else { Ok(resp) };
+        }
         let deposit = r.method == "PUT" && r.url.contains("/msg/");
         if deposit && n.swallow.load(SeqCst) {
-            return Ok(Response { status: 201, retry_after: None, body: vec![] });
+            return Ok(Response { status: 201, ..Default::default() });
         }
         if n.roll(&n.lose_request) {
             return Err(NetError);
@@ -98,7 +141,7 @@ impl Transport for Faulty {
             let mut url = r.url.clone();
             let c = if url.ends_with('A') { "Q" } else { "A" };
             url.replace_range(url.len() - 1.., c);
-            let copy = Request { method: r.method, url, bearer: r.bearer.clone(), headers: vec![], body: r.body.clone() };
+            let copy = Request { method: r.method.clone(), url, bearer: r.bearer.clone(), headers: vec![], body: r.body.clone() };
             self.0.send(copy).await?;
         }
         let resp = self.0.send(r).await?;
@@ -174,7 +217,11 @@ impl Node {
     /// Repite una operación idempotente, reabriendo tras un cierre simulado.
     pub async fn sync(&mut self) -> SyncSummary {
         loop {
-            match self.sync_once().await {
+            let r = async {
+                let s = self.sync_once().await?;
+                self.archive_if_due().await.map(|_| s)
+            };
+            match r.await {
                 Ok(s) => return s,
                 Err(CoreError::Injected) => self.restart(),
                 Err(e) => panic!("{e}"),

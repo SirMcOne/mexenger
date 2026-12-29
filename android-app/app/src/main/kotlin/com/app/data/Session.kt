@@ -2,7 +2,11 @@ package com.app.data
 
 import android.content.Context
 import android.os.Build
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.app.BuildConfig
+import com.app.core.ArchiveStatus
 import com.app.core.Change
 import com.app.core.Conversation
 import com.app.core.Core
@@ -48,6 +52,12 @@ class Session(context: Context, private val scope: CoroutineScope) {
     private val _state = MutableStateFlow(State.LOADING)
     private val _core = MutableStateFlow<Core?>(null)
     private var watcher: Job? = null
+    /**
+     * Frase recién escrita para recuperar la cuenta, por si hay que abrir con
+     * ella la copia de seguridad. Solo en memoria.
+     */
+    var recovering: String? by mutableStateOf(null)
+
     val state: StateFlow<State> = _state.asStateFlow()
     val core: StateFlow<Core?> = _core.asStateFlow()
 
@@ -105,8 +115,14 @@ class Session(context: Context, private val scope: CoroutineScope) {
         }
     }
 
-    suspend fun create(phrase: String, name: String, relay: String, accessCode: String?) = withContext(Dispatchers.IO) {
-        withKey { ready(createCore(db.path, it, name, Build.MODEL.ifEmpty { "Android" }, relay, accessCode, phrase, BuildConfig.DEBUG)) }
+    suspend fun create(
+        phrase: String, name: String, relay: String, accessCode: String?, restored: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
+        withKey {
+            val c = createCore(db.path, it, name, Build.MODEL.ifEmpty { "Android" }, relay, accessCode, phrase, BuildConfig.DEBUG)
+            if (restored) recovering = phrase
+            ready(c)
+        }
     }
 
     /** Se une a una identidad que ya existe en otro dispositivo. */
@@ -166,6 +182,8 @@ private fun <T> Core.observe(relevant: (Change) -> Boolean, read: () -> T): Flow
 }.conflate().flowOn(Dispatchers.IO)
 
 fun Core.conversationsFlow(): Flow<List<Conversation>> = observe({ true }) { conversations() }
+
+fun Core.archiveFlow(): Flow<ArchiveStatus> = observe({ it is Change.Archive }) { archiveStatus() }
 
 fun Core.devicesFlow(): Flow<List<Device>> = observe({ it is Change.Devices }) { devices() }
 

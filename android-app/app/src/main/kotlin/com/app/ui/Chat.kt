@@ -114,6 +114,7 @@ fun Chat(app: App, core: Core, conv: Conversation, revoked: Boolean, back: () ->
                 }
                 conv.contact == ContactState.BLOCKED ->
                     TextButton({ actions.run { core.acceptContact(id) } }) { Text(stringResource(R.string.unblock)) }
+                conv.rejoining -> Text(stringResource(R.string.rejoining, conv.peerName))
                 !conv.usable -> Text(stringResource(R.string.unusable))
                 else -> Composer(draft, { draft = it }, editing != null, !actions.busy, { editing = null; draft = "" }) {
                     val text = draft.trim()

@@ -10,7 +10,7 @@ Versiones comprobadas el 28-12-2026. Se fija `Cargo.lock` y se revisa con `cargo
 | `openmls_sqlite_storage` | 0.4 | Estado MLS dentro de nuestra base |
 | `rusqlite` | **0.41** | Con `bundled-sqlcipher-vendored-openssl` |
 | `uniffi` | 0.33 | Kotlin |
-| `opendal` | 0.60 | BYOS, fase 4 |
+| `opendal` | 0.60 | BYOS, sobre el transporte HTTP propio |
 | `iroh` | 1.7 | P2P, fase 6 |
 | `keyring` | 4.2 | Solo Desktop |
 
@@ -32,7 +32,7 @@ Además: `chacha20poly1305`, `argon2`, `ed25519-dalek`, `zeroize`, `tokio`, un c
 5. Las claves en memoria usan `zeroize`. Ni claves ni contenido aparecen en registros, errores o `Debug`.
 6. La UI no recibe claves ni accede a SQL.
 
-La fachada es `Engine` ([`core-rs/src/engine.rs`](../../core-rs/src/engine.rs)). Leer y escribir es síncrono y local. Solo usan la red `sync_once` (una pasada, para `SyncWorker`), `run` (WebSocket, primer plano y Desktop) y `create_invite`. Todos se pueden cancelar en cualquier punto.
+La fachada es `Engine` ([`core-rs/src/engine.rs`](../../core-rs/src/engine.rs)). Leer y escribir es síncrono y local. Solo usan la red `sync_once` (una pasada, para `SyncWorker`), `run` (WebSocket, primer plano y Desktop), `create_invite` y el archivo (`set_archive`, `archive_now`, `archive_if_due`). `run` incluye el archivo, que no bloquea los mensajes. Todos se pueden cancelar en cualquier punto.
 
 ## 3. Base de datos
 
@@ -64,10 +64,12 @@ El esquema vigente es [`core-rs/src/db/`](../../core-rs/src/db) (`schema.sql` y 
 | `events` | Fuente de verdad, append-only. Un borrado vacía `body` |
 | `messages` | Vista para la UI, reconstruible desde `events` |
 | `receipts`, `pending_receipts`, `gaps` | Acuses y detección de pérdidas |
+| `archive*` | Archivo BYOS: lugar, claves, segmentos propios y ajenos leídos |
+| `routes`, `seen_rejoins` | Vuelta a las conversaciones tras recuperar |
 
 - Una conversación puede tener varios grupos (creación simultánea, reinicio, cambio de suite). Se envía por el activo de menor identificador y se recibe de todos.
 - Si llega otro `event_id` con una secuencia ya usada, se descarta sin bloquear la cola.
-- Fases posteriores añaden, mediante migraciones, `peer_kp_pools`, `seen_rejoins`, `media`, `archive_keys`, `archive_cursors` y `archived_events`.
+- Fases posteriores añaden, mediante migraciones, `peer_kp_pools` y `media`.
 - La búsqueda de texto usará FTS5 en la misma base cifrada. Al borrar un mensaje se elimina también del índice.
 - Los adjuntos locales se guardarán cifrados con su propia clave, fuera de SQLite.
 
@@ -106,9 +108,9 @@ El esquema vigente es [`core-rs/src/db/`](../../core-rs/src/db) (`schema.sql` y 
 - La frase se genera, se muestra y se comprueba antes de crear la identidad: si la app se cierra a medias, no queda una identidad sin copia.
 - `Engine` pertenece a `Application`. UI, `FcmService` y `SyncWorker` comparten instancia y proceso.
 - `FcmService` encola trabajo único acelerado, con `RUN_AS_NON_EXPEDITED_WORK_REQUEST` si no queda cuota.
-- `SyncWorker` llama a `sync_once` con plazo y publica notificaciones locales.
+- `SyncWorker` llama a `sync_once` con plazo, publica notificaciones locales y después llama a `archive_if_due`, también con plazo.
 - FCM puede rebajar la prioridad si los avisos de alta prioridad no producen notificaciones visibles. Por eso los avisos de control, como los acuses, no deben despertar el teléfono: el cliente los agrupa con `X-Push: none` en el depósito.
-- Hay sincronización periódica de respaldo cada 15 minutos como mínimo; Doze puede retrasarla. BYOS usa otra tarea, con red sin límite de datos por defecto.
+- Hay sincronización periódica de respaldo cada 15 minutos como mínimo; Doze puede retrasarla.
 - UnifiedPush se elige en ajustes. El aviso se envía sin cifrar, porque no lleva datos: los distribuidores que exigen Web Push (RFC 8291) pueden rechazarlo.
 - Firebase se inicia a mano y solo si la compilación incluye su configuración. Sin ella no se contacta con Google.
 - El núcleo registra el destino en cada buzón, lo renueva a los 30 días y avisa a la UI si el relay no lo admite.
@@ -132,11 +134,13 @@ El almacén de credenciales de escritorio protege ante el robo del disco, no ant
 
 ## 6. BYOS
 
-- Orden: disco local, S3/R2, WebDAV; después Google Drive.
+- Hay carpeta local (solo en `mx`), S3 y compatibles, y WebDAV; Google Drive queda para la fase 6.
+- Solo se admite `https` con un certificado reconocido. Un NAS con `http` o certificado propio necesita un proxy inverso.
 - Las credenciales se guardan en la base cifrada. Se recomiendan claves limitadas a un prefijo.
 - Drive debe usar el permiso limitado a archivos de la app para evitar acceso completo a la cuenta.
-- La subida usa escritura condicional donde exista. En los demás casos se verifica antes que la secuencia no exista; cada carpeta tiene un solo escritor.
-- Los eventos de un segmento se marcan en `archived_events` solo tras confirmar la subida.
+- Solo se usan las operaciones que todos admiten: leer, escribir, borrar y listar una carpeta. Cada carpeta tiene un solo escritor.
+- `events.archive_seq` indica qué segmento contiene cada evento. Rehacer un segmento es volver a dejar pendiente su contenido.
+- Los fallos del almacenamiento se guardan en `archive_status`, se reintentan con espera de 1 minuto a 1 hora y no afectan a los mensajes.
 
 ## 7. Publicación
 

@@ -19,7 +19,7 @@
     <string name="setup_restore">Ya tengo una frase de recuperación</string>
     <string name="setup_link">Ya uso mexenger en otro dispositivo</string>
     <string name="setup_device">Nombre de este dispositivo</string>
-    <string name="link_intro">Tendrás las mismas conversaciones a partir de ahora. Los mensajes anteriores no se copian. Usa el mismo relay que tu dispositivo principal.</string>
+    <string name="link_intro">Tendrás las mismas conversaciones a partir de ahora. Los mensajes anteriores solo llegan si tienes activada la copia de seguridad. Usa el mismo relay que tu dispositivo principal.</string>
     <string name="link_action">Mostrar código</string>
     <string name="link_title">Vincular dispositivo</string>
     <string name="link_steps">En tu dispositivo principal, abre Ajustes, Dispositivos, Añadir dispositivo, y escanea este código. Deja abiertas las dos aplicaciones.</string>
@@ -27,7 +27,7 @@
     <string name="link_qr">Código QR para vincular este dispositivo</string>
     <string name="link_share">Enviar el código como texto</string>
     <string name="setup_phrase">Frase de 24 palabras</string>
-    <string name="restore_note">Recuperas tu identidad, pero no los mensajes anteriores. Si aún tienes otro dispositivo con tu cuenta, vincúlalo en lugar de esto: recuperar lo deja fuera.</string>
+    <string name="restore_note">Después podrás conectar tu copia de seguridad para recuperar contactos y mensajes. Sin ella, solo recuperas tu identidad. Si aún tienes otro dispositivo con tu cuenta, vincúlalo en lugar de esto: recuperar lo deja fuera.</string>
     <string name="restore">Recuperar</string>
     <string name="phrase_title">Anota estas 24 palabras</string>
     <string name="phrase_text">Son la única forma de recuperar tu identidad. Escríbelas en papel, en orden. No hagas una captura de pantalla.</string>
@@ -110,7 +110,7 @@
     <string name="device_confirm_text">Podrá leer y escribir en todas tus conversaciones. Continúa solo si es tuyo y lo tienes delante.</string>
     <string name="device_remove">Quitar</string>
     <string name="device_remove_title">¿Quitar «%s»?</string>
-    <string name="device_remove_text">Dejará de recibir mensajes. Lo que ya recibió seguirá en él: si lo has perdido, no se puede borrar desde aquí.</string>
+    <string name="device_remove_text">Dejará de recibir mensajes. Lo que ya recibió seguirá en él: si lo has perdido, no se puede borrar desde aquí. Si tienes copia de seguridad, cambia también la contraseña de ese almacenamiento.</string>
     <string name="revoked">Este dispositivo fue desvinculado de tu cuenta. Puedes leer lo que ya tenía, pero no recibirá ni enviará mensajes.</string>
     <string name="notice_added">%s añadió un dispositivo</string>
     <string name="notice_removed">%s quitó un dispositivo</string>
@@ -122,5 +122,46 @@
         <item quantity="one">%d mensaje nuevo</item>
         <item quantity="many">%d mensajes nuevos</item>
         <item quantity="other">%d mensajes nuevos</item>
+    </plurals>
+
+    <string name="error_storage">Copia de seguridad: %s.</string>
+    <string name="rejoining">Esperando a que %s se conecte para seguir la conversación en este dispositivo.</string>
+    <string name="backup">Copia de seguridad</string>
+    <string name="backup_text">Guarda tus contactos y mensajes en un almacenamiento tuyo, cifrados antes de salir de este teléfono. Se recuperan con tu frase de 24 palabras y sirven a todos tus dispositivos.</string>
+    <string name="backup_recover">Indica dónde guardabas la copia de seguridad para recuperar tus contactos y mensajes. Si no tenías ninguna, vuelve atrás.</string>
+    <string name="backup_webdav">WebDAV</string>
+    <string name="backup_webdav_note">Nextcloud, ownCloud y la mayoría de los NAS</string>
+    <string name="backup_s3">Compatible con S3</string>
+    <string name="backup_s3_note">MinIO, Backblaze B2, Cloudflare R2, Amazon S3…</string>
+    <string name="backup_url">Dirección de la carpeta</string>
+    <string name="backup_endpoint">Dirección del servicio</string>
+    <string name="backup_region">Región (opcional)</string>
+    <string name="backup_bucket">Bucket</string>
+    <string name="backup_prefix">Carpeta (opcional)</string>
+    <string name="backup_user">Usuario</string>
+    <string name="backup_password">Contraseña</string>
+    <string name="backup_key">Clave de acceso</string>
+    <string name="backup_secret">Clave secreta</string>
+    <string name="backup_exists">Aquí ya hay una copia tuya. Escribe la frase para recuperarla.</string>
+    <string name="backup_on">Comprobar y activar</string>
+    <string name="backup_restoring">Leyendo la copia guardada…</string>
+    <string name="backup_failed">No se pudo completar: %s. Se volverá a intentar.</string>
+    <string name="backup_last">Última subida: %s</string>
+    <string name="backup_done">Todo está guardado.</string>
+    <string name="backup_note">Se guarda cada pocos minutos mientras la app está en uso. Quien administra el almacenamiento ve cuánto ocupa y cuándo cambia, pero no el contenido.</string>
+    <string name="backup_now">Guardar ahora</string>
+    <string name="backup_change">Usar otro almacenamiento</string>
+    <string name="backup_off">Desactivar</string>
+    <string name="backup_off_title">¿Desactivar la copia de seguridad?</string>
+    <string name="backup_off_text">Se desactiva en todos tus dispositivos. Lo ya guardado seguirá allí hasta que lo borres.</string>
+    <plurals name="backup_pending">
+        <item quantity="one">Falta por guardar %d mensaje.</item>
+        <item quantity="many">Faltan por guardar %d mensajes.</item>
+        <item quantity="other">Faltan por guardar %d mensajes.</item>
+    </plurals>
+    <plurals name="backup_missing">
+        <item quantity="one">Falta o está dañada %d parte de la copia. Algunos mensajes no se han podido recuperar.</item>
+        <item quantity="many">Faltan o están dañadas %d partes de la copia. Algunos mensajes no se han podido recuperar.</item>
+        <item quantity="other">Faltan o están dañadas %d partes de la copia. Algunos mensajes no se han podido recuperar.</item>
     </plurals>
 </resources>

@@ -26,6 +26,9 @@ pub struct Payload {
 pub const MLS: &str = "mls";
 pub const WELCOME: &str = "welcome";
 pub const LINK: &str = "link";
+pub const REJOIN: &str = "rejoin";
+/// Clave del archivo sellada a la de recuperación; no viaja por el relay.
+pub const ARCHIVE_KEY: &str = "archive-key";
 pub const LOG_HINT: &str = "log-hint";
 
 /// Rellena para que `len + overhead` sea exactamente uno de los tamaños.

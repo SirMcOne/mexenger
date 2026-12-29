@@ -21,6 +21,11 @@ pub enum CoreError {
     Network,
     #[error("el relay respondió {0}")]
     Relay(u16),
+    #[error("{0}")]
+    Storage(&'static str),
+    /// El archivo ya existe y solo la frase puede abrirlo.
+    #[error("hace falta la frase de recuperación")]
+    PhraseNeeded,
     /// Fallo simulado en las pruebas.
     #[error("fallo inyectado")]
     Injected,

@@ -10,10 +10,11 @@ mod events;
 mod identity;
 mod mls;
 mod relay;
+mod storage;
 
 pub use codec::{Id16, Id32};
 pub use engine::{
-    Change, ContactState, Conversation, DeviceInfo, DeviceStatus, Engine, IncomingMessage, LinkRequest, MessageView,
+    ArchiveStatus, Change, ContactState, Conversation, DeviceInfo, DeviceStatus, Engine, IncomingMessage, LinkRequest, MessageView,
     Notice, Options, Profile, PushTarget, Status, SyncSummary, TxPoint,
 };
 pub use error::{CoreError, Result};
@@ -22,5 +23,7 @@ pub use error::{CoreError, Result};
 pub fn generate_phrase() -> zeroize::Zeroizing<String> {
     identity::Seed::generate().phrase()
 }
+
+pub use storage::Storage;
 
 pub use relay::{HttpTransport, NetError, Request, Response, Transport, WsStream};

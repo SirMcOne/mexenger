@@ -116,7 +116,7 @@ Un cierre en cualquier punto se recupera al arrancar. Un reenvío duplicado se d
 1. El dispositivo nuevo muestra un QR con su clave, su nombre y un buzón. Vale una hora.
 2. El dispositivo administrador lo escanea, pide confirmación, firma su certificado y la nueva lista de dispositivos, y se los envía.
 3. El nuevo responde con KeyPackages. El administrador lo añade a `self_sync` y a todas las conversaciones, y le envía los contactos.
-4. El nuevo ve los mensajes que cada persona envía desde que supo de él. MLS no permite descifrar los anteriores. El historial llegará con el archivo BYOS (fase 4).
+4. El nuevo ve los mensajes que cada persona envía desde que supo de él. MLS no permite descifrar los anteriores: con archivo BYOS, los lee de él sin configurar nada.
 
 Detalle en [02 §2.3](02-protocolo-y-modelo-de-amenaza.md).
 
@@ -125,13 +125,15 @@ Detalle en [02 §2.3](02-protocolo-y-modelo-de-amenaza.md).
 | Situación | Resultado |
 |---|---|
 | Se pierde un dispositivo y queda otro administrador | Revocarlo y vincular uno nuevo |
-| Se pierden todos; hay frase y BYOS | Se recuperan identidad, contactos e historial archivado. Entra como dispositivo nuevo; un contacto debe volver a añadirlo |
+| Se pierden todos; hay frase y BYOS | Se recuperan identidad, contactos e historial archivado. Entra como dispositivo nuevo y sus contactos lo vuelven a incluir solos cuando se conectan |
 | Se pierden todos; hay frase pero no BYOS | Se recupera solo la identidad. Hay que volver a invitar a los contactos |
 | Se pierden todos y la frase | **Pérdida total e irreversible** |
 
 La app debe explicar la última fila durante el alta y comprobar que la frase se anotó.
 
-Para volver a las conversaciones tras recuperarse, el dispositivo envía a sus contactos una solicitud `rejoin` firmada con la identidad, usando los buzones guardados en el archivo. El cliente que la recibe verifica la firma, avisa del cambio de dispositivo y lo añade.
+Para volver a las conversaciones tras recuperarse, el dispositivo envía a sus contactos una solicitud `rejoin` firmada con la identidad, usando los buzones guardados en el archivo. El cliente que la recibe verifica la firma, abre un grupo nuevo, reenvía lo que no se había entregado y avisa del cambio de dispositivo. No pide confirmación, porque la identidad es la misma. Un contacto bloqueado o sin aceptar no vuelve.
+
+Puede perderse lo recibido en los minutos anteriores a la última subida, o en más tiempo si Android retrasó la tarea.
 
 ## 5. Parámetros
 
@@ -159,7 +161,7 @@ El límite de 100 hojas existe porque cada mensaje se sube una vez por dispositi
 | 1 | `core-rs` + relay + CLI, chat 1-a-1 | Ver pruebas §7 |
 | 2 | Android con push | Entrega con la app en segundo plano y en Doze |
 | 3 | Multi-dispositivo; Desktop con interfaz gráfica pendiente (hoy, `mx`) | Alta, revocación y convergencia de 3 dispositivos |
-| 4 | Adjuntos y BYOS (disco, S3, WebDAV) | Recuperación completa desde frase + BYOS |
+| 4 | BYOS (disco, S3, WebDAV); adjuntos pendientes | Recuperación completa desde frase + BYOS |
 | 5 | Grupos | Commits concurrentes sin bifurcación |
 | 6 | `iroh`, Google Drive, Valkey, iOS | Según demanda |
 

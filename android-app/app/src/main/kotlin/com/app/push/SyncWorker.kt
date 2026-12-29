@@ -32,6 +32,12 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             null
         }
         if (summary != null) app.notifications.show(core, summary.incoming)
+        try {
+            // Después de avisar: puede tardar, y lo que falte sigue otro día.
+            withTimeoutOrNull(TIMEOUT) { core.archiveIfDue() }
+        } catch (_: MxException) {
+            // Se reintenta en la próxima pasada.
+        }
         return when {
             summary?.incomplete == false -> Result.success()
             runAttemptCount < 5 -> Result.retry()

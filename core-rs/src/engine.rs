@@ -22,7 +22,9 @@ use crate::identity::{self, direct_conv_id, normalize_relay, DeviceCert, DeviceL
 use crate::mls::{self, Applied, Decrypted, Device, DeviceChange, GroupMeta, LogRef, Provider};
 use crate::relay::{self, Frame, HttpTransport, Relay, Transport};
 
+mod archive;
 mod devices;
+pub use archive::ArchiveStatus;
 pub use devices::{DeviceInfo, DeviceStatus, LinkRequest};
 use devices::{own_ik, own_list, ready, OwnInfo, Spare};
 
@@ -95,7 +97,7 @@ pub enum ContactState {
     Accepted,
     Blocked,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
     Pending,
     Sent,
@@ -113,6 +115,8 @@ pub struct Conversation {
     pub verified: bool,
     /// Falso si no hay un grupo utilizable y hace falta otra invitación.
     pub usable: bool,
+    /// Recuperada del archivo: espera a que el contacto se conecte.
+    pub rejoining: bool,
     pub last_text: Option<String>,
     pub unread: u32,
 }
@@ -147,6 +151,7 @@ pub enum Change {
     Conversations,
     Messages(Id32),
     Devices,
+    Archive,
 }
 #[derive(Default, Debug)]
 pub struct SyncSummary {
@@ -209,6 +214,10 @@ pub struct Engine {
     changes: broadcast::Sender<Change>,
     kick: Notify,
     relay: AsyncMutex<Relay>,
+    transport: Arc<dyn Transport>,
+    /// Una sola pasada del archivo a la vez. No bloquea los mensajes.
+    archiving: AsyncMutex<()>,
+    archive_kick: Notify,
 }
 
 struct Me {
@@ -348,7 +357,10 @@ impl Engine {
             allow_insecure: o.allow_insecure,
             changes: broadcast::channel(256).0,
             kick: Notify::new(),
-            relay: AsyncMutex::new(Relay::new(o.transport)),
+            relay: AsyncMutex::new(Relay::new(o.transport.clone())),
+            transport: o.transport,
+            archiving: AsyncMutex::new(()),
+            archive_kick: Notify::new(),
         }))
     }
 
@@ -412,24 +424,9 @@ impl Engine {
     /// Crea una invitación de un solo uso, válida 7 días. Necesita conexión:
     /// una invitación cuyo buzón no existe no serviría.
     pub async fn create_invite(&self) -> Result<String> {
-        let now = self.now();
         let (uri, id) = self.tx(|t| {
             let me = ready(t)?;
-            let p = Provider::new(t);
-            let d = Device::load(&p, &me.dk_pub, me.cert.clone())?;
-            let (key_package, kp_ref) = mls::key_package(&p, &d, now, (INVITE_TTL / DAY) as u64)?;
-            let mailbox_address = self.new_mailbox(t, &me.relay_url, None, Some(&kp_ref))?;
-            let id = mailbox_address.mailbox_id;
-            let inv = Invite {
-                v: 1,
-                invite_id: Id16::random(),
-                ik_pub: own_ik(&me)?,
-                name: me.name,
-                device_list: decode(&me.list)?,
-                bundle: Bundle { key_package, mailbox_address },
-                expires_at: now + INVITE_TTL,
-            };
-            let s = d.sign(INVITE, &inv)?;
+            let (s, id) = self.make_invite(t, &me, INVITE_TTL)?;
             Ok((format!("{URI}{}", B64.encode(encode(&s))), id))
         })?;
         let mut net = self.relay.lock().await;
@@ -441,46 +438,72 @@ impl Engine {
         if ready { Ok(uri) } else { Err(CoreError::Network) }
     }
 
+    fn make_invite(&self, t: &Connection, me: &Me, ttl: i64) -> Result<(Signed, Id32)> {
+        let now = self.now();
+        let p = Provider::new(t);
+        let d = Device::load(&p, &me.dk_pub, me.cert.clone())?;
+        let (key_package, kp_ref) = mls::key_package(&p, &d, now, (ttl / DAY) as u64)?;
+        let mailbox_address = self.new_mailbox(t, &me.relay_url, None, Some(&kp_ref))?;
+        let id = mailbox_address.mailbox_id;
+        t.execute("UPDATE own_mailboxes SET retire_at = ? WHERE mailbox_id = ?", params![now + ttl, id])?;
+        let inv = Invite {
+            v: 1,
+            invite_id: Id16::random(),
+            ik_pub: own_ik(me)?,
+            name: me.name.clone(),
+            device_list: decode(&me.list)?,
+            bundle: Bundle { key_package, mailbox_address },
+            expires_at: now + ttl,
+        };
+        Ok((d.sign(INVITE, &inv)?, id))
+    }
+
     /// Acepta una invitación y crea la conversación. No usa la red.
     pub fn accept_invite(&self, uri: &str) -> Result<Id32> {
         let bad = || CoreError::Invalid("invitación");
         let raw = uri.trim().strip_prefix(URI).ok_or_else(bad)?;
         let s: Signed = decode(&B64.decode(raw).map_err(|_| bad())?)?;
         let inv: Invite = s.peek()?;
+        let conv = self.tx(|t| {
+            let me = ready(t)?;
+            self.join_invite(t, &me, &s, &inv)?;
+            Ok(direct_conv_id(&me.user_id, &identity::user_id(&inv.ik_pub)))
+        })?;
+        self.changed(Change::Conversations);
+        self.kick.notify_one();
+        Ok(conv)
+    }
+
+    /// Devuelve si hizo falta crear un grupo.
+    fn join_invite(&self, t: &Connection, me: &Me, s: &Signed, inv: &Invite) -> Result<bool> {
         let now = self.now();
         if inv.v != 1 || inv.expires_at <= now {
             return Err(CoreError::Invalid("invitación caducada"));
         }
         check_name(&inv.name)?;
         inv.bundle.mailbox_address.check(self.allow_insecure)?;
-        let conv = self.tx(|t| {
-            let me = ready(t)?;
-            let p = Provider::new(t);
-            let (kp, cert) = mls::parse_key_package(&p, &inv.bundle.key_package, now)?;
-            s.check(&cert.dk_pub, INVITE)?;
-            if cert.ik_pub != inv.ik_pub || cert.user_id == me.user_id || cert.device_id == me.device_id {
-                return Err(bad());
-            }
-            let conv = direct_conv_id(&me.user_id, &cert.user_id);
-            if upsert_contact(t, &conv, &cert, &inv.device_list, &inv.name, "accepted")? {
-                self.touch_contact(t, &cert.user_id, "state_stamp")?;
-            }
-            if Group::active(t, &conv)?.is_some() {
-                return Ok(conv); // Ya podemos hablar: la invitación no hace falta.
-            }
-            let mut admins = vec![me.user_id, cert.user_id];
-            admins.sort();
-            let to = PeerAddress { device_id: cert.device_id, user_id: cert.user_id, address: inv.bundle.mailbox_address.clone() };
-            // Los demás dispositivos propios entran desde el principio.
-            let others: Vec<_> = own_list(&me)?.devices.into_iter().filter(|d| *d != me.device_id).collect();
-            let spares = self.take_spares(t, &me, &others)?;
-            let lists = vec![decode(&me.list)?, inv.device_list.clone()];
-            self.create_group(t, &me, &conv, "direct", admins, lists, spares, Some((to, kp)))?;
-            Ok(conv)
-        })?;
-        self.changed(Change::Conversations);
-        self.kick.notify_one();
-        Ok(conv)
+        let p = Provider::new(t);
+        let (kp, cert) = mls::parse_key_package(&p, &inv.bundle.key_package, now)?;
+        s.check(&cert.dk_pub, INVITE)?;
+        if cert.ik_pub != inv.ik_pub || cert.user_id == me.user_id || cert.device_id == me.device_id {
+            return Err(CoreError::Invalid("invitación"));
+        }
+        let conv = direct_conv_id(&me.user_id, &cert.user_id);
+        if upsert_contact(t, &conv, &cert, &inv.device_list, &inv.name, "accepted")? {
+            self.touch_contact(t, &cert.user_id, "state_stamp")?;
+        }
+        if Group::active(t, &conv)?.is_some() {
+            return Ok(false); // Ya podemos hablar: la invitación no hace falta.
+        }
+        let mut admins = vec![me.user_id, cert.user_id];
+        admins.sort();
+        let to = PeerAddress { device_id: cert.device_id, user_id: cert.user_id, address: inv.bundle.mailbox_address.clone() };
+        // Los demás dispositivos propios entran desde el principio.
+        let others: Vec<_> = own_list(me)?.devices.into_iter().filter(|d| *d != me.device_id).collect();
+        let spares = self.take_spares(t, me, &others)?;
+        let lists = vec![decode(&me.list)?, inv.device_list.clone()];
+        self.create_group(t, me, &conv, "direct", admins, lists, spares, Some((to, kp)))?;
+        Ok(true)
     }
 
     /// Crea un grupo MLS, su log y su buzón, y envía los Welcomes.
@@ -606,11 +629,13 @@ impl Engine {
                         (SELECT text FROM messages m WHERE m.conv_id = v.conv_id ORDER BY order_key DESC LIMIT 1),
                         (SELECT count(*) FROM messages m WHERE m.conv_id = v.conv_id AND m.status = 'received'
                             AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.event_id = m.event_id AND r.state = 2)),
+                        EXISTS (SELECT 1 FROM routes r WHERE r.user_id = v.peer_user AND r.wanted = 1),
                         (SELECT max(at) FROM messages m WHERE m.conv_id = v.conv_id) AS last
                  FROM conversations v JOIN contacts k ON k.user_id = v.peer_user
                  ORDER BY last DESC NULLS LAST",
                 [],
                 |r| {
+                    let usable = r.get(4)?;
                     Ok(Conversation {
                         conv_id: r.get(0)?,
                         peer_name: r.get(1)?,
@@ -620,7 +645,8 @@ impl Engine {
                             _ => ContactState::Blocked,
                         },
                         verified: r.get(3)?,
-                        usable: r.get(4)?,
+                        usable,
+                        rejoining: !usable && r.get(7)?,
                         last_text: r.get(5)?,
                         unread: r.get(6)?,
                     })
@@ -901,6 +927,7 @@ impl Engine {
             t.execute("DELETE FROM inbound_raw WHERE received_at <= ?", [now - 30 * DAY])?;
             t.execute("DELETE FROM seen_blobs WHERE at <= ?", [now - 30 * DAY])?;
             t.execute("DELETE FROM early_receipts WHERE at <= ?", [now - 30 * DAY])?;
+            t.execute("DELETE FROM seen_rejoins WHERE at <= ?", [now - 30 * DAY])?;
             // Ya cumplieron su función y nadie los volverá a pedir.
             t.execute(
                 "UPDATE events SET body = NULL WHERE body IS NOT NULL AND received_at <= ?
@@ -1383,6 +1410,7 @@ impl Engine {
         }
         match (&*pl.kind, gid) {
             (env::WELCOME, None) => self.on_welcome(t, &mailbox, lobby, &pl.body)?,
+            (env::REJOIN, Some(gid)) => self.on_rejoin(t, &Group::get(t, &gid)?, &pl.body)?,
             (env::LINK, None) if lobby => self.on_link(t, &pl.body)?,
             (env::MLS, None) => {
                 t.execute("UPDATE inbound_raw SET wait_epoch = ? WHERE id = ?", params![WAIT_WELCOME, id])?;
@@ -1821,7 +1849,14 @@ impl Engine {
 
     /// Mantiene la conexión y sincroniza hasta que se cancele el futuro.
     /// Cancelarlo es seguro en cualquier punto.
-    pub async fn run(&self, mut on_sync: impl FnMut(SyncSummary) + Send) -> Result<()> {
+    pub async fn run(&self, on_sync: impl FnMut(SyncSummary) + Send) -> Result<()> {
+        tokio::select! {
+            r = self.run_messages(on_sync) => r,
+            r = self.run_archive() => r,
+        }
+    }
+
+    async fn run_messages(&self, mut on_sync: impl FnMut(SyncSummary) + Send) -> Result<()> {
         let mut wait = 1u64;
         loop {
             let started = tokio::time::Instant::now();
@@ -1986,20 +2021,27 @@ fn upsert_contact(t: &Connection, conv: &Id32, cert: &DeviceCert, list: &Signed,
                 "UPDATE contacts SET device_list = ?, device_list_version = ? WHERE user_id = ?",
                 params![raw, version, cert.user_id],
             )?;
-            let used = rows(
-                t,
-                "SELECT p.group_id, p.device_id FROM peer_mailboxes p JOIN groups g USING (group_id)
-                 WHERE g.conv_id = ? AND p.user_id = ?",
-                params![conv, cert.user_id],
-                |r| Ok((r.get::<_, Id32>(0)?, r.get::<_, Id16>(1)?)),
-            )?;
-            let live: BTreeSet<_> = used.iter().filter(|(_, d)| l.devices.contains(d)).map(|(g, _)| *g).collect();
-            for (g, _) in used.iter().filter(|(g, _)| !live.contains(g)) {
-                t.execute("UPDATE groups SET state = 'superseded' WHERE group_id = ? AND state = 'active'", [g])?;
-            }
+            retire_dead_groups(t, conv, &cert.user_id, &l)?;
             Ok(state == "accepted" && was != "accepted")
         }
     }
+}
+
+/// Deja de enviar por los grupos en los que no queda ningún dispositivo
+/// autorizado del contacto.
+fn retire_dead_groups(t: &Connection, conv: &Id32, user: &Id32, l: &DeviceList) -> Result<()> {
+    let used = rows(
+        t,
+        "SELECT p.group_id, p.device_id FROM peer_mailboxes p JOIN groups g USING (group_id)
+         WHERE g.conv_id = ? AND p.user_id = ?",
+        params![conv, user],
+        |r| Ok((r.get::<_, Id32>(0)?, r.get::<_, Id16>(1)?)),
+    )?;
+    let live: BTreeSet<_> = used.iter().filter(|(_, d)| l.devices.contains(d)).map(|(g, _)| *g).collect();
+    for (g, _) in used.iter().filter(|(g, _)| !live.contains(g)) {
+        t.execute("UPDATE groups SET state = 'superseded' WHERE group_id = ? AND state = 'active'", [g])?;
+    }
+    Ok(())
 }
 
 fn put_list(t: &Connection, g: &Id32, user: &Id32, list: &[u8]) -> Result<()> {

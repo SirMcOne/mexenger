@@ -8,6 +8,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use core_rs::{
     Change, ContactState, CoreError, DeviceInfo, DeviceStatus, Engine, Id16, Id32, MessageView, Notice, Options, Profile, Status,
+    Storage,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -96,10 +97,52 @@ enum Cmd {
     },
     /// Renueva las claves de la conversación
     Rotate { chat: String },
+    /// Copia de seguridad cifrada en un almacenamiento tuyo
+    Backup {
+        #[command(subcommand)]
+        cmd: Backup,
+    },
     /// Sincroniza una vez
     Sync,
     /// Conversación en vivo
     Chat { chat: String },
+}
+
+/// Las contraseñas se piden por la entrada estándar si no están en el entorno.
+/// Si allí ya hay una copia de esta identidad, se pide la frase y se recupera.
+#[derive(Subcommand)]
+enum Backup {
+    /// Guarda en una carpeta de este equipo
+    Dir { path: PathBuf },
+    /// Guarda en un servicio compatible con S3
+    S3 {
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long, default_value = "auto")]
+        region: String,
+        #[arg(long)]
+        bucket: String,
+        #[arg(long, default_value = "")]
+        prefix: String,
+        #[arg(long)]
+        access_key: String,
+        #[arg(long, env = "MX_BACKUP_SECRET", hide_env_values = true)]
+        secret: Option<String>,
+    },
+    /// Guarda en un servidor WebDAV, como Nextcloud
+    Webdav {
+        url: String,
+        #[arg(long)]
+        user: String,
+        #[arg(long, env = "MX_BACKUP_SECRET", hide_env_values = true)]
+        secret: Option<String>,
+    },
+    /// Muestra el estado
+    Status,
+    /// Lee y sube ahora
+    Now,
+    /// Deja de guardar copias en todos tus dispositivos
+    Off,
 }
 
 fn key_file(db: &Path) -> PathBuf {
@@ -174,6 +217,68 @@ async fn sync(e: &Engine) -> Res {
     if s.incomplete {
         eprintln!("sincronización incompleta; en cola: {}", s.queued);
     }
+    e.archive_if_due().await?;
+    Ok(())
+}
+
+fn ask(what: &str) -> Res<String> {
+    eprintln!("{what}:");
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s)?;
+    Ok(s.trim_end_matches(['\r', '\n']).into())
+}
+
+async fn backup(e: &Engine, cmd: Backup) -> Res {
+    let secret = |s: Option<String>| s.map_or_else(|| ask("Contraseña del almacenamiento"), Ok);
+    let storage = match cmd {
+        Backup::Status => return backup_status(e),
+        Backup::Now => {
+            e.archive_now().await?;
+            return backup_status(e);
+        }
+        Backup::Off => {
+            e.disable_archive()?;
+            println!("Desactivada. Lo ya guardado sigue allí.");
+            return sync(e).await;
+        }
+        Backup::Dir { path } => {
+            std::fs::create_dir_all(&path)?;
+            Storage::Folder { path: path.canonicalize()?.to_str().ok_or("ruta no válida")?.into() }
+        }
+        Backup::S3 { endpoint, region, bucket, prefix, access_key, secret: s } => {
+            Storage::S3 { endpoint, region, bucket, prefix, access_key, secret_key: secret(s)? }
+        }
+        Backup::Webdav { url, user, secret: s } => Storage::WebDav { url, user, password: secret(s)? },
+    };
+    match e.set_archive(storage.clone(), None).await {
+        Err(CoreError::PhraseNeeded) => {
+            let phrase = ask("Ya hay una copia de esta identidad. Escribe las 24 palabras para recuperarla")?;
+            e.set_archive(storage, Some(&phrase)).await?;
+        }
+        r => r?,
+    }
+    e.archive_now().await?;
+    sync(e).await?;
+    backup_status(e)
+}
+
+fn backup_status(e: &Engine) -> Res {
+    let s = e.archive_status()?;
+    let Some((kind, place)) = s.storage else {
+        println!("Sin copia de seguridad");
+        return Ok(());
+    };
+    println!("{kind}: {}", clean(&place));
+    if s.restoring {
+        println!("Recuperación sin terminar");
+    }
+    println!("Mensajes sin guardar: {}", s.pending);
+    if s.missing > 0 {
+        println!("Partes de la copia que faltan o están dañadas: {}", s.missing);
+    }
+    if let Some(e) = s.error {
+        println!("Último fallo: {e}");
+    }
     Ok(())
 }
 
@@ -193,10 +298,7 @@ async fn run() -> Res {
     if let Cmd::Init { name, relay, device, restore, access_code } = a.cmd {
         let mut phrase = None;
         if restore {
-            eprintln!("Escribe las 24 palabras:");
-            let mut s = String::new();
-            std::io::stdin().read_line(&mut s)?;
-            phrase = Some(s);
+            phrase = Some(ask("Escribe las 24 palabras")?);
         }
         let key = load_key(&a.db).or_else(|_| new_key(&a.db))?;
         let p = Profile { display_name: name, device_name: device, relay_url: relay, access_code };
@@ -276,6 +378,7 @@ async fn run() -> Res {
                 let state = match c.contact {
                     ContactState::Requested => " [solicitud]",
                     ContactState::Blocked => " [bloqueado]",
+                    ContactState::Accepted if c.rejoining => " [esperando a que se conecte]",
                     ContactState::Accepted if !c.usable => " [necesita otra invitación]",
                     ContactState::Accepted if c.verified => " [verificado]",
                     ContactState::Accepted => "",
@@ -319,6 +422,7 @@ async fn run() -> Res {
             e.rotate_keys(find(&e, &chat)?)?;
             sync(&e).await?;
         }
+        Cmd::Backup { cmd } => backup(&e, cmd).await?,
         Cmd::Sync => sync(&e).await?,
         Cmd::Chat { chat } => live(e, &chat).await?,
     }
@@ -379,7 +483,7 @@ async fn live(e: Arc<Engine>, chat: &str) -> Res {
                 None => break,
             },
             ch = changes.recv() => {
-                if matches!(ch, Ok(Change::Messages(id)) if id != c) || matches!(ch, Ok(Change::Conversations)) {
+                if matches!(ch, Ok(Change::Messages(id)) if id != c) || matches!(ch, Ok(Change::Conversations | Change::Archive)) {
                     continue;
                 }
                 let new: Vec<_> = e.messages(c, None, 100)?.into_iter().filter(|m| seen.insert(m.event_id)).collect();

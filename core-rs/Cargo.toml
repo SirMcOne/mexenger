@@ -14,6 +14,10 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 getrandom = "0.3"
 hex = "0.4"
 hkdf = "0.13"
+http = "1"
+percent-encoding = "2"
+# Sin su transporte HTTP: usa el de este núcleo.
+opendal = { version = "0.60", default-features = false, features = ["reqsign-rustcrypto", "services-fs", "services-s3", "services-webdav"] }
 openmls = "0.10"
 openmls_basic_credential = "0.7"
 openmls_rust_crypto = "0.7"

@@ -74,9 +74,9 @@ struct Spares {
     address: MailboxAddress,
     key_packages: Vec<serde_bytes::ByteBuf>,
 }
-#[derive(Serialize, Deserialize)]
-struct SharedContact {
-    ik_pub: Id32,
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct SharedContact {
+    pub ik_pub: Id32,
     name: String,
     state: String,
     state_stamp: String,
@@ -244,7 +244,7 @@ impl Engine {
     }
 
     pub fn is_admin(&self) -> Result<bool> {
-        self.read(|c| Ok(c.query_row("SELECT ik_priv IS NOT NULL AND revoked_at IS NULL FROM local_device", [], |r| r.get(0))?))
+        self.read(is_admin)
     }
 
     pub fn devices(&self) -> Result<Vec<DeviceInfo>> {
@@ -279,7 +279,8 @@ impl Engine {
                 return Ok(());
             }
             let devices = old.devices.iter().copied().filter(|d| *d != device).collect();
-            self.set_own_list(t, &next_list(&me, &old, &ik, devices, self.now()))
+            self.set_own_list(t, &next_list(&me, &old, &ik, devices, self.now()))?;
+            self.adopt_archive(t, &device)
         })?;
         self.changed(Change::Devices);
         self.kick.notify_one();
@@ -454,6 +455,18 @@ impl Engine {
         self.sync_own_devices(t, &me, &new)
     }
 
+    /// Los contactos rechazan una lista que no sea posterior a la que conocen,
+    /// y el reloj de un dispositivo perdido pudo ir adelantado.
+    pub(super) fn surpass_list(&self, t: &Connection, old: &Signed) -> Result<()> {
+        let me = me(t)?;
+        let (old, mine) = (DeviceList::verify(old, &own_ik(&me)?)?, own_list(&me)?);
+        if old.version < mine.version || old.devices.contains(&me.device_id) || old.version >= i64::MAX as u64 {
+            return Ok(());
+        }
+        let list = DeviceList::issue(&admin_key(t)?, old.version + 1, mine.devices, Some(hash("mx/device-list/v1", &me.list)));
+        self.set_own_list(t, &list)
+    }
+
     fn sync_own_devices(&self, t: &Connection, me: &Me, list: &DeviceList) -> Result<()> {
         let have = rows(t, "SELECT device_id FROM own_devices", [], |r| r.get::<_, Id16>(0))?;
         for d in have.iter().filter(|d| !list.devices.contains(d)) {
@@ -478,6 +491,7 @@ impl Engine {
             t.execute(&format!("DELETE FROM {table}"), [])?;
         }
         drop_spares(t, rows(t, "SELECT kp_ref FROM spare_kps", [], |r| r.get(0))?)?;
+        self.forget_archive(t)?;
         self.changed(Change::Conversations);
         Ok(())
     }
@@ -586,7 +600,11 @@ impl Engine {
         }
         self.changed(Change::Devices);
         if a.author == me.user_id {
-            return self.set_own_list(t, &a.change.list);
+            self.set_own_list(t, &a.change.list)?;
+            if !a.removed.is_empty() && g.conv == self_conv_id(&me.user_id) && ready(t).is_ok() {
+                self.rotate_archive_key(t)?; // Ya no está en el grupo: no verá la nueva.
+            }
+            return Ok(());
         }
         let v = a.change.list.peek::<DeviceList>()?.version as i64;
         t.execute(
@@ -595,12 +613,17 @@ impl Engine {
         )?;
         let added = a.change.added.iter().map(|_| "device_added");
         for kind in added.chain(a.removed.iter().map(|_| "device_removed")) {
-            t.execute(
-                "INSERT INTO notices (notice_id, conv_id, order_key, kind, at) VALUES (?,?,?,?,?)",
-                params![Id16::random(), g.conv, events::stamp(t, now, &me.device_id)?, kind, now],
-            )?;
+            self.notice(t, &g.conv, kind, now)?;
         }
         self.changed(Change::Messages(g.conv));
+        Ok(())
+    }
+
+    pub(super) fn notice(&self, t: &Connection, conv: &Id32, kind: &str, now: i64) -> Result<()> {
+        t.execute(
+            "INSERT INTO notices (notice_id, conv_id, order_key, kind, at) VALUES (?,?,?,?,?)",
+            params![Id16::random(), conv, events::stamp(t, now, &me(t)?.device_id)?, kind, now],
+        )?;
         Ok(())
     }
 
@@ -617,12 +640,17 @@ impl Engine {
     }
 
     fn share(&self, t: &Connection, contacts: Vec<SharedContact>) -> Result<()> {
+        self.emit_self(t, events::SELF_CONTACTS, &contacts)
+    }
+
+    /// Envía algo a los demás dispositivos propios, si los hay.
+    pub(super) fn emit_self<T: Serialize>(&self, t: &Connection, kind: &str, v: &T) -> Result<()> {
         let conv = self_conv_id(&me(t)?.user_id);
         let Some(g) = Group::active(t, &conv)? else { return Ok(()) };
         let alone: bool =
             t.query_row("SELECT NOT EXISTS (SELECT 1 FROM peer_mailboxes WHERE group_id = ?)", [g.id], |r| r.get(0))?;
         if !alone {
-            self.emit(t, &conv, events::SELF_CONTACTS, events::body(&contacts))?;
+            self.emit(t, &conv, kind, events::body(v))?;
         }
         Ok(())
     }
@@ -634,7 +662,7 @@ impl Engine {
             let part = users.by_ref().take(50).filter_map(|u| shared_contact(t, &u).transpose());
             self.share(t, part.collect::<Result<_>>()?)?;
         }
-        Ok(())
+        self.share_archive(t)
     }
 
     pub(super) fn own_info(&self, t: &Connection, conv: &Id32) -> Result<OwnInfo> {
@@ -687,6 +715,7 @@ impl Engine {
                 self.on_device_name(t, &d)?;
                 self.changed(Change::Devices);
             }
+            events::SELF_ARCHIVE => self.on_shared_archive(t, body)?,
             events::SELF_KP => self.store_spares(t, &e.author_device, decode(body)?)?,
             _ => {}
         }
@@ -704,7 +733,7 @@ impl Engine {
         Ok(())
     }
 
-    fn on_contact(&self, t: &Connection, c: SharedContact) -> Result<()> {
+    pub(super) fn on_contact(&self, t: &Connection, c: SharedContact) -> Result<()> {
         let bad = || CoreError::Invalid("contacto");
         let me = me(t)?;
         let user = identity::user_id(&c.ik_pub);
@@ -740,6 +769,9 @@ impl Engine {
             "UPDATE contacts SET device_list = ?1, device_list_version = ?2 WHERE user_id = ?3 AND device_list_version < ?2",
             params![encode(&c.device_list), version, user],
         )?;
+        // Pudo recuperar su cuenta: ya no queda nadie en los grupos anteriores.
+        let current: Vec<u8> = t.query_row("SELECT device_list FROM contacts WHERE user_id = ?", [user], |r| r.get(0))?;
+        retire_dead_groups(t, &conv, &user, &valid_list(&current, &c.ik_pub)?)?;
         if c.verified_stamp > verified_stamp {
             t.execute(
                 "UPDATE contacts SET verified_at = ?, verified_stamp = ? WHERE user_id = ?",
@@ -825,6 +857,10 @@ pub(super) fn ready(c: &Connection) -> Result<Me> {
     if me.revoked { Err(CoreError::Invalid("este dispositivo fue desvinculado")) } else { Ok(me) }
 }
 
+pub(super) fn is_admin(c: &Connection) -> Result<bool> {
+    Ok(c.query_row("SELECT ik_priv IS NOT NULL AND revoked_at IS NULL FROM local_device", [], |r| r.get(0))?)
+}
+
 pub(super) fn is_linking(c: &Connection) -> Result<bool> {
     Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM linking)", [], |r| r.get(0))?)
 }
@@ -895,7 +931,7 @@ pub(super) fn forget_used_spares(t: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn shared_contact(c: &Connection, user: &Id32) -> Result<Option<SharedContact>> {
+pub(super) fn shared_contact(c: &Connection, user: &Id32) -> Result<Option<SharedContact>> {
     let row = c
         .query_row(
             "SELECT ik_pub, display_name, state, state_stamp, verified_at, verified_stamp, device_list

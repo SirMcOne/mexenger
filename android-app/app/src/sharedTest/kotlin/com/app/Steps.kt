@@ -9,7 +9,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import kotlin.test.assertEquals
 
 // Pasos comunes a las pruebas en la JVM y en un dispositivo.
@@ -27,7 +27,7 @@ fun Ui.tap(text: String) {
 }
 
 fun Ui.type(label: String, text: String) =
-    onNode(hasText(label) and hasSetTextAction()).performScrollTo().performTextInput(text)
+    onNode(hasText(label) and hasSetTextAction()).performScrollTo().performTextReplacement(text)
 
 /** Recorre el alta completa, incluida la comprobación de la frase. */
 fun Ui.createIdentity(relay: String, filled: () -> Unit = {}) {

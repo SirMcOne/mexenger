@@ -1059,7 +1059,7 @@ impl Engine {
     /// Caducidades locales.
     fn sweep(&self) -> Result<()> {
         let now = self.now();
-        self.tx(|t| {
+        let expired: Vec<Id32> = self.tx(|t| {
             t.execute("DELETE FROM outbox WHERE expires_at <= ?", [now])?;
             t.execute("DELETE FROM inbound_raw WHERE received_at <= ?", [now - 30 * DAY])?;
             t.execute("DELETE FROM seen_blobs WHERE at <= ?", [now - 30 * DAY])?;
@@ -1071,15 +1071,21 @@ impl Engine {
                  AND conv_id IN (SELECT conv_id FROM conversations WHERE conv_type = 'self_sync')",
                 [now - MESSAGE_TTL],
             )?;
-            t.execute(
+            let expired = rows(
+                t,
                 // En un grupo basta con que le haya llegado a alguien.
                 "UPDATE messages SET status = 'expired' WHERE status IN ('pending','sent') AND at <= ?
-                 AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.event_id = messages.event_id)",
+                 AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.event_id = messages.event_id) RETURNING conv_id",
                 [now - MESSAGE_TTL],
+                |r| r.get(0),
             )?;
             self.prune_pool(t)?;
-            Ok(())
-        })
+            Ok(expired)
+        })?;
+        for c in expired.into_iter().collect::<BTreeSet<_>>() {
+            self.changed(Change::Messages(c));
+        }
+        Ok(())
     }
 
     fn mailbox_keys(&self, relay: &str) -> Result<Vec<(Id32, SigningKey)>> {
@@ -2023,7 +2029,9 @@ impl Engine {
             wait += random_below(wait as u64 / 4);
             match r {
                 Ok(r) if matches!(r.status, 200 | 201) => {
-                    self.tx(|t| sent(t, i.id))?;
+                    if let Some(conv) = self.tx(|t| sent(t, i.id))? {
+                        self.changed(Change::Messages(conv));
+                    }
                     continue;
                 }
                 // El mismo blob_id con otro contenido: solo por colisión.
@@ -2173,6 +2181,9 @@ impl Engine {
             next = tokio::time::Instant::now() + Duration::from_secs(30);
             // Un buzón nuevo exige ampliar la suscripción.
             let now = self.registered(&url)?;
+            if now == 0 {
+                return Ok(()); // Otro dispositivo quitó a este: no queda nada que escuchar.
+            }
             if now != boxes {
                 boxes = now;
                 let sess = self.session(&mut net, &url).await?;
@@ -2364,17 +2375,14 @@ fn enqueue(
     Ok(())
 }
 
-fn sent(t: &Connection, id: i64) -> Result<()> {
+/// Devuelve la conversación si con esto el mensaje queda enviado.
+fn sent(t: &Connection, id: i64) -> Result<Option<Id32>> {
     let event: Option<Id16> =
         t.query_row("DELETE FROM outbox WHERE outbox_id = ? RETURNING event_id", [id], |r| r.get(0))?;
-    if let Some(e) = event {
-        t.execute(
-            "UPDATE messages SET status = 'sent' WHERE event_id = ?1 AND status = 'pending'
-             AND NOT EXISTS (SELECT 1 FROM outbox WHERE event_id = ?1)",
-            [e],
-        )?;
-    }
-    Ok(())
+    let Some(e) = event else { return Ok(None) };
+    let sql = "UPDATE messages SET status = 'sent' WHERE event_id = ?1 AND status = 'pending'
+               AND NOT EXISTS (SELECT 1 FROM outbox WHERE event_id = ?1) RETURNING conv_id";
+    Ok(t.query_row(sql, [e], |r| r.get(0)).optional()?)
 }
 
 fn queue_receipt(t: &Connection, conv: &Id32, id: &Id16, state: u8) -> Result<()> {

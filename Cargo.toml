@@ -1,5 +1,7 @@
 [workspace]
-members = ["core-rs", "core-ffi", "cli"]
+members = ["core-rs", "core-ffi", "cli", "desktop-tauri"]
+# El escritorio necesita WebKitGTK en Linux: se compila aparte, con `-p`.
+default-members = ["core-rs", "core-ffi", "cli"]
 resolver = "2"
 
 [workspace.package]

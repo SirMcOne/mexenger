@@ -128,19 +128,25 @@ Los adjuntos se descifran al leerlos. Otra app los abre mediante un `ContentProv
 
 ## 5. Desktop: Windows y Linux
 
-- Tauri v2 enlaza `core-rs` directamente. El `Engine` vive en el estado de Tauri.
-- `tauri-plugin-single-instance` evita abrir dos veces la base.
-- **WebView:** CSP estricta, sin contenido remoto, permisos mínimos y texto de mensajes insertado siempre como texto. Los comandos no exponen claves ni rutas arbitrarias. Los enlaces se abren en el navegador tras validar el esquema.
-- **Clave:** Windows Credential Manager o Secret Service mediante `keyring`.
-- Si Linux no dispone de Secret Service, se pide una contraseña maestra: Argon2id con 64 MiB, 3 iteraciones y paralelismo 1, ajustable al equipo. Nunca se guarda la clave en claro.
-- En la bandeja mantiene el WebSocket, con reconexión exponencial y sincronización al salir de suspensión.
-- Paquetes firmados `.msi`, `.exe`, `.AppImage` y `.deb`. Las actualizaciones verifican firma.
+Está en [`desktop-tauri`](../../desktop-tauri/README.md). Tauri v2 enlaza `core-rs` directamente y el `Engine` vive en el proceso principal; la ventana es HTML y JavaScript sin dependencias.
+
+- **Una sola copia:** `tauri-plugin-single-instance`. Abrir la app otra vez muestra la ventana y le entrega el enlace de invitación, que nunca se acepta solo.
+- **WebView:** CSP sin código en línea, sin red y sin contenido remoto. No puede navegar fuera de la app. Solo tiene permiso para escuchar avisos de cambios y llamar a las órdenes propias. El texto ajeno se inserta siempre como texto.
+- **Imágenes:** la ventana nunca recibe los bytes que envió otra persona. El proceso principal comprueba las medidas, decodifica con bibliotecas en Rust y entrega una imagen nueva. Solo se admiten JPEG, PNG, WebP y GIF.
+- **Archivos:** la ventana no da ni recibe rutas. Los diálogos los abre el proceso principal y devuelve un identificador de un solo uso. No se abren archivos recibidos: se guardan, y en Windows quedan marcados como llegados de fuera.
+- **Fotos:** se puede enviar una copia rehecha, sin metadatos, o el original.
+- **Enlaces:** solo `http` y `https`, sin credenciales en la dirección, y tras mostrar la dirección completa.
+- **Clave:** Windows Credential Manager o Secret Service mediante `keyring`. `mx.key` solo guarda el nombre de la entrada; cada base usa la suya.
+- Si el almacén no funciona, se pide una contraseña de 8 caracteres o más: Argon2id con 64 MiB, 3 iteraciones y paralelismo 1. Los parámetros se guardan junto a la clave cifrada. Nunca se guarda la clave en claro.
+- **Segundo plano:** al cerrar la ventana sigue conectado, salvo que se desactive en Ajustes. Si el reloj salta más de 25 segundos, supone que el equipo estuvo suspendido y reconecta.
+- **Avisos:** por defecto solo dicen «Mensaje nuevo», porque muchos escritorios los muestran con la pantalla bloqueada.
+- **Paquetes:** `.deb` y `.AppImage`; `.msi` y `.exe` desde Windows. Falta firmarlos y las actualizaciones automáticas, que deberán verificar la firma.
 
 El almacén de credenciales de escritorio protege ante el robo del disco, no ante malware del mismo usuario.
 
 ## 6. BYOS
 
-- Hay carpeta local (solo en `mx`), S3 y compatibles, y WebDAV; Google Drive queda para la fase 6.
+- Hay carpeta local (en escritorio y `mx`), S3 y compatibles, y WebDAV; Google Drive queda para la fase 6.
 - Solo se admite `https` con un certificado reconocido. Un NAS con `http` o certificado propio necesita un proxy inverso.
 - Las credenciales se guardan en la base cifrada. Se recomiendan claves limitadas a un prefijo.
 - Drive debe usar el permiso limitado a archivos de la app para evitar acceso completo a la cuenta.

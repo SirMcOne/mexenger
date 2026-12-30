@@ -164,7 +164,7 @@ El límite de 100 hojas existe porque cada mensaje se sube una vez por dispositi
 | 0 | Vectores de prueba y revisión de 02 | Formatos congelados como `v1` |
 | 1 | `core-rs` + relay + CLI, chat 1-a-1 | Ver pruebas §7 |
 | 2 | Android con push | Entrega con la app en segundo plano y en Doze |
-| 3 | Multi-dispositivo; Desktop con interfaz gráfica pendiente (hoy, `mx`) | Alta, revocación y convergencia de 3 dispositivos |
+| 3 | Multi-dispositivo y Desktop | Alta, revocación y convergencia de 3 dispositivos |
 | 4 | BYOS (disco, S3, WebDAV) y adjuntos | Recuperación completa desde frase + BYOS |
 | 5 | Grupos | Commits concurrentes sin bifurcación |
 | 6 | `iroh`, Google Drive, Valkey, iOS | Según demanda |

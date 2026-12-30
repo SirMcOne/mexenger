@@ -1,4 +1,5 @@
 /target/
+/desktop-tauri/gen/
 *.db
 *.db-*
 *.db.key

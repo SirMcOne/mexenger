@@ -11,6 +11,7 @@ Mensajería local-first con cifrado de extremo a extremo. La nube transporta byt
 | `core-rs` | Núcleo: identidad, MLS, base cifrada y sincronización |
 | `core-ffi` | API del núcleo para Kotlin |
 | [`android-app`](android-app/README.md) | App Android |
+| [`desktop-tauri`](desktop-tauri/README.md) | App de escritorio para Linux y Windows |
 | `cli` | Cliente de pruebas `mx` |
 
 ## Probar un chat en local

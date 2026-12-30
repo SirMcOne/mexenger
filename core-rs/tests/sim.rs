@@ -368,6 +368,78 @@ async fn live_over_websocket() {
     tasks.iter().for_each(|t| t.abort());
 }
 
+/// La interfaz solo relee cuando se le avisa: nada visible cambia en silencio.
+#[tokio::test]
+async fn visible_changes_are_announced() {
+    struct Screen {
+        e: Arc<Engine>,
+        rx: tokio::sync::broadcast::Receiver<Change>,
+        chats: String,
+        messages: HashMap<Id32, String>,
+    }
+    impl Screen {
+        fn read(e: &Engine) -> (String, HashMap<Id32, String>) {
+            let all = e.conversations().unwrap();
+            let m = all.iter().map(|c| (c.conv_id, format!("{:?}", e.messages(c.conv_id, None, 100).unwrap())));
+            (format!("{all:?}"), m.collect())
+        }
+        fn new(n: &Node) -> Self {
+            let e = n.e.clone().unwrap();
+            let rx = e.subscribe();
+            let (chats, messages) = Self::read(&e);
+            Self { e, rx, chats, messages }
+        }
+        fn check(&mut self, step: &str) {
+            let mut got = vec![];
+            while let Ok(c) = self.rx.try_recv() {
+                got.push(c);
+            }
+            let (chats, messages) = Self::read(&self.e);
+            assert!(chats == self.chats || !got.is_empty(), "{step}: la lista cambió sin avisar");
+            for (c, m) in &messages {
+                let told = got.iter().any(|g| matches!(g, Change::Messages(x) if x == c));
+                // Una conversación nueva se abre leyéndola entera.
+                assert!(self.messages.get(c).is_none_or(|old| old == m) || told, "{step}: los mensajes cambiaron sin avisar");
+            }
+            (self.chats, self.messages) = (chats, messages);
+        }
+    }
+    let r = relay();
+    let (mut a, mut b, c) = pair(&r.url, (0, 0)).await;
+    settle(&mut a, &mut b).await;
+    let (mut sa, mut sb) = (Screen::new(&a), Screen::new(&b));
+    let first = a.send_text(c, "uno").unwrap();
+    let g = a.create_group("Grupo", &[b.user_id().unwrap()]).unwrap();
+    a.send_text(g, "al grupo").unwrap();
+    for step in 0..12 {
+        for (who, n) in [("a", &mut a), ("b", &mut b)] {
+            n.sync().await;
+            sa.check(&format!("{who} sincroniza en {step}"));
+            sb.check(&format!("{who} sincroniza en {step}"));
+        }
+        a.clock.fetch_add(20_000, SeqCst);
+        match step {
+            3 => b.accept_contact(g).unwrap(),
+            4 => [c, g].into_iter().for_each(|c| b.mark_read(c).unwrap()),
+            6 => a.edit_message(c, first, "dos").unwrap(),
+            7 => a.delete_message(c, first).unwrap(),
+            8 => a.rename_group(g, "Otro").unwrap(),
+            9 => drop(b.send_text(c, "sin conexión").unwrap()),
+            10 => b.leave_group(g).unwrap(),
+            _ => {}
+        }
+        sa.check(&format!("acción {step}"));
+        sb.check(&format!("acción {step}"));
+    }
+    a.send_text(c, "caduca").unwrap();
+    a.sync().await;
+    a.clock.fetch_add(15 * 24 * 3_600_000, SeqCst);
+    sa.check("antes de caducar");
+    a.sync().await;
+    assert!(a.messages(c, None, 9).unwrap().iter().any(|m| m.status == Status::Expired));
+    sa.check("caducar");
+}
+
 #[tokio::test]
 async fn relay_restart_and_lost_mailboxes() {
     let r = relay();

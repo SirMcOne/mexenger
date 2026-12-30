@@ -1,0 +1,38 @@
+[package]
+name = "mexenger-desktop"
+version.workspace = true
+edition.workspace = true
+description = "Mensajería local-first con cifrado de extremo a extremo"
+
+[[bin]]
+name = "mexenger"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+argon2 = { version = "0.6", features = ["zeroize"] }
+base64 = "0.22"
+chacha20poly1305 = "0.11"
+core-rs = { path = "../core-rs" }
+getrandom = "0.3"
+hex = { version = "0.4", features = ["serde"] }
+# Solo los formatos que se muestran; menos código que lee datos ajenos.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+keyring = "4.2"
+notify-rust = "4"
+open = "5"
+qrcodegen = "1.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.13", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["time", "sync", "macros"] }
+url = "2"
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"
